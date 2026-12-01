@@ -1,14 +1,12 @@
 import {
-  ModelsIcon,
-  WebSearchIcon,
-  ImageGenerationIcon,
-  VoiceIcon,
-} from "@/components/icons/product-icons";
-import { useContext, useEffect, type Dispatch, type SetStateAction } from "react";
-import {
   ChevronRight,
-  type LucideIcon,
-} from "lucide-react";
+  ImageGenerationIcon,
+  ModelsIcon,
+  VoiceIcon,
+  WebSearchIcon,
+  type IconComponent,
+} from "@/icons";
+import { useContext, useEffect, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 
 import { HostNavigationContext } from "@/components/remote/HostSwitcher";
@@ -39,10 +37,12 @@ export function OverviewSettings({
   settings,
   onSelectSection,
   showBrandLogos,
+  usageCard,
 }: {
   settings: SettingsPayload;
   onSelectSection: (section: SettingsSectionKey) => void;
   showBrandLogos: boolean;
+  usageCard?: ReactNode;
 }) {
   const { t } = useTranslation();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
@@ -76,7 +76,7 @@ export function OverviewSettings({
   return (
     <div className="settings-stack">
       <section className="rounded-panel bg-settings-surface p-6">
-        <TokenUsageCard usage={settings.usage} timeZone={settings.agent.timezone} />
+        {usageCard ?? <TokenUsageCard usage={settings.usage} timeZone={settings.agent.timezone} />}
       </section>
 
       <section>
@@ -186,7 +186,7 @@ export function AppearanceSettings({ themePreference, onChangeTheme, localPrefs,
 function OverviewRowIcon({
   icon: Icon,
 }: {
-  icon: LucideIcon;
+  icon: IconComponent;
 }) {
   return (
     <span className="grid h-9 w-9 shrink-0 place-items-center rounded-control bg-muted text-foreground/82 transition-colors dark:bg-muted/70">
@@ -267,7 +267,7 @@ function OverviewListRow({
   showBrandLogos = false,
   onClick,
 }: {
-  icon: LucideIcon;
+  icon: IconComponent;
   valueLogoProvider?: string | null;
   title: string;
   value: string;

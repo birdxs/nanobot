@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.goal_permission import goal_mutation_allowed, goal_mutation_permission
-from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.base import Tool
 from nanobot.agent.tools.context import (
     RequestContext,
@@ -463,7 +463,7 @@ async def test_goal_tools_registered_by_builtin_assembly(tmp_path):
     bus = MessageBus()
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
-    loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model",
+    loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model",
                      builtin_assembly=install_goal)
 
     create = loop.tools.get("create_goal")
@@ -519,7 +519,7 @@ async def test_goal_assembly_preserves_builtin_plugin_precedence(tmp_path, monke
         registry.register(supplied)
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
-    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model",
+    loop = make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model",
                      tool_registry=registry, builtin_assembly=install_goal)
     try:
         if caller_supplied:
@@ -528,3 +528,24 @@ async def test_goal_assembly_preserves_builtin_plugin_precedence(tmp_path, monke
             assert isinstance(loop.tools.get("create_goal"), CreateGoalTool)
     finally:
         await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "blocked"])
+async def test_agent_cannot_cancel_a_goal(tmp_path, status):
+    sm = SessionManager(tmp_path)
+    create, update, ctx = _tools(sm)
+    try:
+        await _execute(create, ctx, objective="Finish the task")
+        if status == "blocked":
+            await _execute(update, ctx, action="block", recap="Waiting for access")
+        before = (await sm.state.read_header("websocket:c1")).metadata[GOAL_STATE_KEY]
+        result = await _execute(update, ctx, action="cancel", recap="Cancelled by agent")
+        assert result.is_error
+        assert "complete, block, or replace" in result
+        assert (await sm.state.read_header("websocket:c1")).metadata[GOAL_STATE_KEY] == before
+        guidance = await create.runtime_context_provider()(_request_context(metadata={}))
+        assert guidance is not None and "/cancel_goal" in guidance.content
+        assert f"Goal ({status}):\nFinish the task" in guidance.content
+    finally:
+        await sm.state.aclose()

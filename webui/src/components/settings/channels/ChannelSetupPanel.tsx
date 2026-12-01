@@ -1,4 +1,5 @@
 import { channelValidationMessage } from "./validationMessages";
+import { LoadingRing } from "@/components/ui/loading-ring";
 import {
   Suspense,
   useEffect,
@@ -8,10 +9,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import {
-  Loader2,
-  Plus,
-} from "lucide-react";
+import { Plus } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import { channelUiContribution } from "@/channel-plugins/registry";
@@ -38,7 +36,6 @@ import {
   ChannelRuntimeError,
   CHANNEL_SETUP_PANEL_CLASS_NAME,
   channelSetup,
-  channelToggleChecked,
   localizedChannelDisplayName,
 } from "@/components/settings/channels/ChannelIdentity";
 import { ChannelSetupSurfaceView } from "@/components/settings/channels/ChannelSetupSurfaceView";
@@ -130,7 +127,7 @@ export function ChannelSetupPanel({
           className="h-8 rounded-full px-3 text-[12px] font-semibold"
         >
           {enableBusy ? (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+            <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
           ) : (
             <Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden />
           )}
@@ -434,7 +431,7 @@ function ChannelSetupSurface({
     }
   };
 
-  const enabled = pendingEnabled ?? channelToggleChecked(feature);
+  const enabled = pendingEnabled ?? feature.enabled;
   const toggleEnabled = async (next: boolean) => {
     if (actionPending) return;
     if (next) {
@@ -490,7 +487,7 @@ function ChannelPluginLoading({ compact = false }: { compact?: boolean }) {
           : `${CHANNEL_SETUP_PANEL_CLASS_NAME} min-h-48`,
       )}
     >
-      <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden />
+      <LoadingRing className="h-4 w-4" />
       {t("settings.status.loading")}
     </div>
   );

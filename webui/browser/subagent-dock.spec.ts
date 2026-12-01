@@ -10,6 +10,27 @@ async function settledMotion(target: Locator) {
 }
 
 for (const width of [1440, 390]) {
+  test(`opens a session without detached past results at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/browser/fixture.html?case=subagent-dock&past&saved");
+    const messages = page.getByTestId("thread-message-region");
+    const archives = messages.locator("[data-subagent-results]");
+    await expect(page.getByTestId("subagent-task-dock-trigger")).toContainText("Running: 3");
+    await expect(archives).toHaveCount(0);
+    await page.getByRole("button", { name: "全部完成", exact: true }).click();
+    await expect(archives).toHaveCount(1);
+    await expect(archives).toContainText("Completed: 3");
+    await archives.locator("[data-subagent-results-summary]").click();
+    await expect(archives.locator("[data-subagent-id]")).toHaveCount(3);
+    await messages.evaluate(node => { node.scrollTop = 0; });
+    await settledMotion(messages);
+    await page.screenshot({ path: info.outputPath("results-with-prompt.png") });
+    await page.reload();
+    await expect(archives).toHaveCount(1);
+    await expect(archives).toContainText("Completed: 3");
+    await expect(page.getByTestId("subagent-task-dock-trigger")).toHaveCount(0);
+  });
+
   test(`keeps subtasks reachable through long replies, independent list scrolling and detail handoff at ${width}px`, async ({ page }, info) => {
     const errors: string[] = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -70,6 +91,18 @@ for (const width of [1440, 390]) {
       expect(stopBounds.height).toBeGreaterThanOrEqual(44);
     }
     await headerTitle.locator("..").screenshot({ path: info.outputPath("running-detail-header-stop.png") });
+    const detailBounds = (await detail.boundingBox())!;
+    const more = detail.getByRole("button", { name: "Message actions" }).first();
+    await more.click();
+    const actions = page.getByRole("dialog", { name: "Message actions" });
+    await expect(actions).toBeVisible();
+    await settledMotion(actions);
+    const backdrop = page.locator("[data-dialog-backdrop]").filter({ has: actions });
+    expect(await backdrop.boundingBox()).toEqual(detailBounds);
+    const sheet = (await actions.boundingBox())!;
+    expect(sheet.y + sheet.height).toBeCloseTo(detailBounds.y + detailBounds.height, 0);
+    await backdrop.click({ position: { x: 24, y: 24 } });
+    await expect(more).toBeFocused();
     await detail.getByRole("button", { name: "Close", exact: true }).click();
     await expect(detail).toHaveCount(0);
     await expect(tree).toBeVisible();
@@ -681,7 +714,7 @@ for (const width of [1440, 390]) {
     await trigger.click();
     await settledMotion(page.getByTestId("subagent-task-dock"));
     const input = page.getByRole("textbox").first();
-    for (const [query, inserted] of [["/", "/history"], ["@ref", "@reference "]]) {
+    for (const [query, inserted] of [["/", "/inspect"], ["@ref", "@reference "]]) {
       await input.fill(query);
       const option = page.getByRole("option").first();
       await expect(option).toBeVisible();

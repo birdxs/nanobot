@@ -19,6 +19,7 @@ from nanobot.bus.events import OutboundMessage
 from nanobot.bus.outbound_events import ProgressEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.feishu.runtime import FeishuChannel, FeishuConfig
+from nanobot.command.results import command_result, line
 
 
 def _make_feishu_channel(
@@ -675,21 +676,15 @@ async def test_send_new_session_text_suppressed_in_p2p_only() -> None:
     p2p = _make_feishu_channel()
     p2p._send_message_sync = MagicMock()
 
-    await p2p.send(OutboundMessage(
-        channel="feishu",
-        chat_id="ou_alice",
-        content="New session started.",
-        metadata={"chat_type": "p2p"},
+    await p2p.send_command_result(command_result(
+        "feishu", "ou_alice", "/new", line("new.done"), metadata={"chat_type": "p2p", "locale": "zh-CN"}, outcome="session_reset",
     ))
 
     group = _make_feishu_channel()
     group._send_message_sync = MagicMock(return_value="om_text")
 
-    await group.send(OutboundMessage(
-        channel="feishu",
-        chat_id="oc_group",
-        content="New session started.",
-        metadata={"chat_type": "group"},
+    await group.send_command_result(command_result(
+        "feishu", "oc_group", "/new", line("new.done"), metadata={"chat_type": "group", "locale": "zh-CN"}, outcome="session_reset",
     ))
 
     p2p._send_message_sync.assert_not_called()
@@ -759,6 +754,57 @@ async def test_on_message_keeps_longer_mention_key_that_shares_bot_prefix() -> N
 
     assert len(captured) == 1
     assert captured[0]["content"] == "@Alice (ou_alice) /new @nanobot (ou_bot)"
+
+
+@pytest.mark.asyncio
+async def test_post_files_download_and_reach_inbound_message(monkeypatch, tmp_path) -> None:
+    channel = _make_feishu_channel()
+    channel._processed_message_ids.clear()
+    channel._add_reaction = AsyncMock(return_value=None)
+    monkeypatch.setattr(feishu, "get_media_dir", lambda _channel: tmp_path)
+    channel._download_file_sync = MagicMock(return_value=(b"pdf content", None))
+    payload = {
+        "content": [[{"tag": "text", "text": "Please read"}]],
+        "files": [{"file_key": "file_test", "file_name": "notice.pdf", "is_folder": False}],
+    }
+
+    await channel._on_message(_make_feishu_event(
+        message_id="om_post_file", msg_type="post", content=json.dumps(payload),
+    ))
+
+    inbound = await asyncio.wait_for(channel.bus.consume_inbound(), timeout=1)
+    saved = tmp_path / "notice.pdf"
+    channel._download_file_sync.assert_called_once_with("om_post_file", "file_test", "file")
+    assert saved.read_bytes() == b"pdf content"
+    assert inbound.media == [str(saved)]
+    assert "Please read" in inbound.content
+    assert str(saved) in inbound.content
+
+
+@pytest.mark.asyncio
+async def test_post_folder_and_failed_file_are_reported_without_media() -> None:
+    channel = _make_feishu_channel()
+    channel._processed_message_ids.clear()
+    channel._add_reaction = AsyncMock(return_value=None)
+    channel._download_file_sync = MagicMock(return_value=(None, None))
+    payload = {
+        "content": [[{"tag": "text", "text": "Please read"}]],
+        "files": [
+            {"file_name": "project", "is_folder": True},
+            {"file_key": "file_bad", "file_name": "broken.pdf", "is_folder": False},
+        ],
+    }
+
+    await channel._on_message(_make_feishu_event(
+        message_id="om_post_failure", msg_type="post", content=json.dumps(payload),
+    ))
+
+    inbound = await asyncio.wait_for(channel.bus.consume_inbound(), timeout=1)
+    channel._download_file_sync.assert_called_once_with("om_post_failure", "file_bad", "file")
+    assert inbound.media == []
+    assert "project" in inbound.content
+    assert "zip" in inbound.content
+    assert "download failed" in inbound.content
 
 
 @pytest.mark.asyncio

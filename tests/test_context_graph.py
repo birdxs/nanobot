@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from agent.session_helpers import make_agent_loop
 
 from nanobot.context_graph import graph_from_sources
 from nanobot.context_sources import PromptSourcesEvent, capture_sources
@@ -14,7 +15,7 @@ def graph_from_observations(sources):
 def graph_from_build(build):
     with capture_sources() as sources:
         build()
-    return graph_from_observations(sources)
+    return graph_from_observations([*sources.sources, *(sources.system_sources or [])])
 
 
 def test_markdown_discovers_only_real_local_links_without_reading_targets(tmp_path: Path):
@@ -190,7 +191,6 @@ async def test_queued_skill_sources_reach_the_request(tmp_path: Path):
     from unittest.mock import AsyncMock, MagicMock
 
     from nanobot.agent.context import TranscriptInput
-    from nanobot.agent.loop import AgentLoop
     from nanobot.agent.tools.context import RequestContext
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
@@ -202,14 +202,14 @@ async def test_queued_skill_sources_reach_the_request(tmp_path: Path):
     provider = MagicMock()
     provider.get_default_model.return_value = 'test-model'
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content='Done', tool_calls=[], usage=None))
-    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model='test-model')
+    loop = make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model='test-model')
     loop.tools.get_definitions = MagicMock(return_value=[])
     session = await loop.sessions.state.get('websocket:skill-provenance')
     message = InboundMessage(channel='websocket', sender_id='user', chat_id='skill-provenance', content='$example')
     runtime = loop.llm_runtime()
     request = RequestContext(channel='websocket', chat_id='skill-provenance', session_key=session.key,
                              runtime=runtime, original_user_text='$example')
-    blocks = await loop._resolve_runtime_context_for_request(request, loop.tools)
+    blocks = await loop._resolve_runtime_context_for_request(request, loop.tools, include_memory=True)
     assert await loop._persist_user_message_early(message, session, runtime_context_blocks=blocks)
     expected_path = str(skill / 'SKILL.md')
     from nanobot.events import EventSink
@@ -226,7 +226,8 @@ async def test_queued_skill_sources_reach_the_request(tmp_path: Path):
     injected = [m for call in provider.chat_stream_with_retry.call_args_list
                 for m in call.kwargs['messages'] if m.get('role') == 'user' and '$example' in str(m.get('content'))]
     assert injected
-    graph = graph_from_observations([source for event in events if isinstance(event, PromptSourcesEvent) for source in event.sources])
+    graph = graph_from_observations([source for event in events if isinstance(event, PromptSourcesEvent)
+                                     for source in (*event.sources, *(event.system_sources or ()))])
     assert any(node['path'] == expected_path and node['state'] == 'loaded' for node in graph['nodes'])
     assert {'source': expected_path, 'target': str(skill / 'guide.md')} in graph['edges']
 
@@ -254,6 +255,6 @@ def test_image_with_explicit_skill_reports_sources(tmp_path: Path):
     with capture_sources() as sources:
         current = ContextBuilder(tmp_path).build_current_message("$example", media=[str(image)])
     assert isinstance(current["content"], list)
-    graph = graph_from_observations(sources)
+    graph = graph_from_observations(sources.sources)
     assert graph["nodes"][0]["state"] == "loaded"
     assert graph["edges"] == [{"source": str(skill / "SKILL.md"), "target": str(skill / "guide.md")}]

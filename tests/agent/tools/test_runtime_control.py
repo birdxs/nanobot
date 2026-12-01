@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.context import RequestContext, request_context
@@ -28,13 +29,11 @@ from nanobot.security.workspace_access import (
     build_workspace_scope,
     reset_workspace_scope,
 )
-from nanobot.session.keys import UNIFIED_SESSION_KEY
 from nanobot.utils.llm_runtime import LLMRuntime
 
 
 def _make_loop(
     tmp_path: Path, *, allow_set: bool = False, restricted: bool = False, sandbox: str = "",
-    unified_session: bool = False,
 ) -> AgentLoop:
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
@@ -42,14 +41,12 @@ def _make_loop(
         my=MyToolConfig(allow_set=allow_set), restrict_to_workspace=restricted,
     )
     tools_config.exec.sandbox = sandbox
-    return AgentLoop(
+    return make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,
         model="test-model",
         tools_config=tools_config,
-        restrict_to_workspace=restricted,
-        unified_session=unified_session,
     )
 
 
@@ -431,7 +428,6 @@ async def test_workspace_context_uses_request_scope_not_active_tool_scope(
         assert "old-project" not in block.content
         assert ("File access: project and tool-specific allowed paths only." in block.content) is restricted
         assert ("Shell sandbox configured" in block.content) is bool(sandbox)
-        assert "OS permissions" in block.content
         assert "system-enforced" not in block.content
     finally:
         reset_workspace_scope(token)
@@ -457,7 +453,7 @@ async def test_workspace_context_does_not_require_my_tool(tmp_path: Path) -> Non
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="done"))
     await loop.process_direct("Read the current project", ephemeral=True)
     message = provider.chat_stream_with_retry.await_args.kwargs["messages"][-1]
-    assert "File access: no workspace restriction." in message["content"]
+    assert f"Current project (JSON path): {json.dumps(str(tmp_path.resolve()), ensure_ascii=False)}" in message["content"]
 
 
 @pytest.mark.asyncio
@@ -482,7 +478,11 @@ async def test_access_changes_refresh_only_new_message_and_preserve_prefix(tmp_p
     first, second, third = [LLMProvider._sanitize_empty_content(call.kwargs["messages"]) for call in calls]
     assert json.dumps(second[:len(first)]) == json.dumps(first)
     assert "File access: project and tool-specific allowed paths only." in first[-1]["content"]
-    assert "File access: no workspace restriction." in second[-1]["content"]
+    assert second[-1]["content"].endswith(
+        f"{RUNTIME_CONTEXT_TAG}\n"
+        f"Current project (JSON path): {json.dumps(str(project.resolve()), ensure_ascii=False)}\n"
+        f"{RUNTIME_CONTEXT_END}"
+    )
     assert json.dumps(str(other.resolve())) in third[-1]["content"]
     assert json.dumps(str(project.resolve())) not in third[-1]["content"]
     assert all(call.kwargs["tools"] == calls[0].kwargs["tools"] for call in calls)
@@ -505,7 +505,7 @@ async def test_followup_only_joins_matching_tool_scope(tmp_path: Path, same_scop
     project = tmp_path / "project"
     project.mkdir()
     (project / "marker.txt").write_text("active project", encoding="utf-8")
-    loop = _make_loop(tmp_path / "agent", unified_session=True)
+    loop = _make_loop(tmp_path / "agent")
     loop.provider.generation = GenerationSettings()
     loop.provider.chat_stream_with_retry = AsyncMock(side_effect=[
         LLMResponse(content=None, tool_calls=[
@@ -513,7 +513,7 @@ async def test_followup_only_joins_matching_tool_scope(tmp_path: Path, same_scop
         ]),
         LLMResponse(content="done"),
     ])
-    session = await loop.sessions.state.get(UNIFIED_SESSION_KEY)
+    session = await loop.sessions.state.get("websocket:chat")
     session.metadata["workspace_scope"] = {"project_path": str(project), "access_mode": "restricted"}
     session.add_message("user", "Start")
     await loop.sessions.state.prepare_input(session)
@@ -596,7 +596,6 @@ async def test_workspace_context_compaction_reuses_serialized_prefix(
         await loop.process_direct("Check again", session_key=session.key)
     current = provider.chat_stream_with_retry.await_args.kwargs["messages"][-1]["content"]
     assert current.count("Current project (JSON path):") == 1
-    assert "File access: no workspace restriction." in current
 
 
 @pytest.mark.asyncio

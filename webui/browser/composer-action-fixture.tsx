@@ -1,18 +1,40 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
+import { MessageBubble } from "@/components/MessageBubble";
+import { ComposerDraftStore } from "@/lib/composer-draft";
+import type { UIMessage } from "@/lib/types";
+import { ToastProvider } from "@/components/ui/toast";
+
+export function installMissingMicrophonePreview() {
+  Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+    value: async () => { throw new DOMException("No microphone", "NotFoundError"); },
+  });
+}
 
 export function ComposerActionFixture({ parameters }: { parameters: URLSearchParams }) {
+  const { t } = useTranslation();
   const [running, setRunning] = useState(false);
   const [stopRequested, setStopRequested] = useState(false);
-  return <main className="mx-auto w-full max-w-5xl px-4 pt-24">
+  const [message, setMessage] = useState<UIMessage>();
+  const [draftStore] = useState(() => new ComposerDraftStore());
+  const paths = parameters.has("paths");
+  return <ToastProvider><main className="mx-auto w-full max-w-5xl px-4" style={{ paddingTop: "6rem" }}>
+    {message && <MessageBubble message={message} />}
     <ThreadComposer
       variant={parameters.get("composerVariant") === "thread" ? "thread" : "hero"}
-      placeholder={parameters.has("opening") ? "Opening a new topic…" : undefined}
+      placeholder={parameters.has("opening") ? t("thread.composer.placeholderOpening") : undefined}
       modelLabel="Preview"
-      goalState={parameters.has("goal") ? { active: true, objective: "Keep the work in focus." } : undefined}
       isStreaming={running}
       onTranscribeAudio={async () => "Voice draft"}
-      onSend={() => { setStopRequested(false); setRunning(true); }}
+      draftKey={paths ? "browser-paths" : undefined} draftStore={draftStore} persistDraft={paths}
+      onInspectAttachment={paths ? async (path) => ({
+        path, name: "chart.png", kind: "image", mime: "image/png", size: 12, url: "/api/media/" + path.slice(2),
+      }) : undefined}
+      onSend={(content, attachments) => {
+        if (paths) setMessage({ id: "sent", role: "user", content, media: attachments?.map(a => a.preview), createdAt: 1 });
+        setStopRequested(false); setRunning(true);
+      }}
       onStop={() => setStopRequested(true)}
     />
     <div className="mt-6 flex gap-4 text-sm">
@@ -20,5 +42,5 @@ export function ComposerActionFixture({ parameters }: { parameters: URLSearchPar
       <button onClick={() => { setRunning(false); setStopRequested(false); }}>Finish response</button>
       <button onClick={() => document.documentElement.classList.toggle("dark")}>Toggle theme</button>
     </div>
-  </main>;
+  </main></ToastProvider>;
 }

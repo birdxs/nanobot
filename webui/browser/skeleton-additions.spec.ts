@@ -42,6 +42,36 @@ for (const width of [390, 1440]) for (const locale of ["en", "zh-CN"]) {
       await page.clock.setFixedTime(new Date("2026-10-19T12:00:00Z"));
     });
 
+    test("settings route boundary places the first card in the live settings grid", async ({ page }) => {
+      for (const [section, live, startup] of [
+        ["overview", "section.rounded-panel", ".startup-usage"],
+        ["models", '[data-testid^="model-call-order-row"]', '.startup-setting[data-control="preset"]'],
+        ["capabilities", ".settings-row", ".startup-capabilities .startup-setting"],
+        ["appearance", ".appearance-theme-grid", ".startup-themes"],
+        ["advanced", ".settings-row", ".startup-advanced .startup-setting"],
+        ["runtime", ".settings-row", ".startup-runtime .startup-setting"],
+        ["about", "img[src$='nanobot_mark.svg']", ".startup-about-brand > :first-child"],
+      ]) {
+        await page.goto(fixture("settings", "loaded", `&section=${section}`));
+        await settle(page);
+        const bounds = await boxes(page.locator("[data-settings-section]").locator(live).first());
+        await page.goto(fixture("settings", "startup", `&section=${section}`));
+        sameBoxes(await boxes(page.locator(startup).first()), bounds, section);
+      }
+    });
+
+    test("remote directory reserves the local host row before directory data arrives", async ({ page }) => {
+      await page.goto(fixture("remote", "loaded"));
+      await settle(page);
+      const local = await boxes(page.locator("[data-settings-section='remote'] .settings-list-row"));
+      for (const state of ["startup", "loading"]) {
+        await page.goto(fixture("remote", state));
+        await settle(page);
+        sameBoxes(await boxes(page.locator(".startup-directory-local")), local, state);
+        if (state === "loading") await accessibleSkeleton(page);
+      }
+    });
+
     test("sidebar rows preserve comfortable, compact and touch density", async ({ page }) => {
       for (const extra of ["", "&compact"]) {
         await page.goto(fixture("chats", "loaded", extra));
@@ -54,9 +84,10 @@ for (const width of [390, 1440]) for (const locale of ["en", "zh-CN"]) {
       }
     });
 
-    test("settings sections preserve their loaded row layout", async ({ page }, testInfo) => {
-      for (const section of ["notifications", "capabilities", "runtime", "advanced", "overview", "models", "about"]) {
-        const extra = `&section=${section}${section === "notifications" ? "&notificationPermission=granted" : ""}`;
+    for (const surface of ["notifications", "capabilities", "runtime", "advanced", "sandbox", "overview", "models", "about"]) {
+      test(`settings ${surface} preserves its loaded row layout`, async ({ page }, testInfo) => {
+        const section = surface === "sandbox" ? "advanced" : surface;
+        const extra = `&section=${section}${section === "notifications" ? "&notificationPermission=granted" : ""}${surface === "sandbox" ? "&sandboxSettings" : ""}`;
         await page.goto(fixture("settings", "loaded", extra));
         const target = page.locator("[data-settings-section]");
         if (section === "notifications") {
@@ -70,9 +101,10 @@ for (const width of [390, 1440]) for (const locale of ["en", "zh-CN"]) {
           await expect(target.getByRole("switch")).toHaveCount(2);
           await expect(target.getByRole("switch").first()).toBeEnabled();
         }
-        if (section === "runtime") await expect(page.locator('[data-settings-section] button').filter({ hasText: locale === "en" ? "Start API server" : "启动 API 服务" })).toBeVisible();
+        if (section === "runtime") await expect(target.getByText("Langfuse", { exact: true })).toBeVisible();
         await settle(page);
-        const selector = section === "overview" ? "section button.group" : section === "models" ? '[data-testid^="model-call-order-row"], .settings-footer' : section === "about" ? ".settings-list-row" : ".settings-row";
+        // Collapsed options remain mounted for drafts but do not occupy the visible layout.
+        const selector = section === "overview" ? "section button.group" : section === "models" ? '[data-testid^="model-call-order-row"], .settings-footer' : section === "about" ? ".settings-list-row" : ".settings-row:not([inert] *)";
         const notificationDetails = section === "notifications" ? ", .settings-list-inset > .border-t, section > p" : "";
         const proxyForm = section === "advanced" ? ", [data-shared-proxy-editor]" : "";
         const loaded = await boxes(target.locator(selector + notificationDetails + proxyForm));
@@ -91,8 +123,8 @@ for (const width of [390, 1440]) for (const locale of ["en", "zh-CN"]) {
           await testInfo.attach("notifications-layout", { body: JSON.stringify({ loaded, skeleton, loadedControls, skeletonControls }, null, 2), contentType: "application/json" });
         }
         await accessibleSkeleton(page);
-      }
-    });
+      });
+    }
 
     test("appearance stays usable and keeps its layout while gateway settings load or fail", async ({ page }) => {
       await page.addInitScript(() => localStorage.setItem("nanobot-webui.settings-preferences", JSON.stringify({
@@ -101,7 +133,7 @@ for (const width of [390, 1440]) for (const locale of ["en", "zh-CN"]) {
       await page.goto(fixture("settings", "loaded", "&section=appearance"));
       const target = page.locator('[data-settings-section="appearance"]');
       const ready = async () => {
-        await expect(target.locator("[data-reading-preview-content] strong")).toBeVisible();
+        await expect(target.locator("[data-reading-preview-content] .markdown-content p").first()).toBeVisible();
         await expect(target.locator("[data-reading-preview-content] .markdown-content p").first()).toHaveCSS("font-size", "24px");
         await settle(page);
       };
@@ -121,6 +153,17 @@ for (const width of [390, 1440]) for (const locale of ["en", "zh-CN"]) {
         await expect(target.locator("[data-reading-preview-content] .markdown-content p").first()).toHaveCSS("font-size", "22px");
         expect(await page.evaluate(() => JSON.parse(localStorage.getItem("nanobot-webui.settings-preferences")!).customReadingTextSize)).toBe(22);
       }
+    });
+
+    test("automation route boundary preserves the composer and calendar below the title", async ({ page }) => {
+      const fixture = "/browser/fixture.html?case=tools-catalog&layout&section=automations";
+      await page.route("**/api/webui/automations", () => {});
+      await page.goto(fixture);
+      await settle(page);
+      const live = await Promise.all([".thread-composer-surface", ".automation-panel-toolbar", width === 390 ? "[data-agenda-skeleton-row]" : ".automation-calendar-day"].map(selector => boxes(page.locator(selector).first())));
+      await page.goto(`${fixture}&startup`);
+      const startup = [".startup-automation-composer", ".startup-calendar-toolbar", width === 390 ? ".startup-agenda > div" : ".startup-calendar-days > div"];
+      for (const [index, selector] of startup.entries()) sameBoxes(await boxes(page.locator(selector).first()), live[index], selector);
     });
 
     test("calendar and task skeletons retain their toolbar and real date grid", async ({ page }) => {

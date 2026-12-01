@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from nanobot.agent.context import ContextBuilder
+from nanobot.channels.registry import make_reply_format_resolver
 from nanobot.runtime_context import RuntimeContextBlock
 
 
@@ -69,22 +70,6 @@ def test_selected_project_path_follows_shared_cache_prefix(tmp_path) -> None:
     assert prompt_a == builder.build_system_prompt(workspace=project_a)
 
 
-@pytest.mark.parametrize("selected_project", [False, True])
-def test_system_prompt_reflects_current_dream_memory_contract(tmp_path, selected_project) -> None:
-    workspace = _make_workspace(tmp_path)
-    builder = ContextBuilder(workspace)
-    project = tmp_path / "project" if selected_project else workspace
-    project.mkdir(exist_ok=True)
-
-    prompt = builder.build_system_prompt(workspace=project)
-
-    assert "memory/history.jsonl" in prompt
-    assert (
-        "Only Dream memory-consolidation tasks may edit the profile and long-term memory files "
-        "listed above."
-    ) in prompt
-
-
 def test_provider_context_appended_after_user_content(tmp_path) -> None:
     workspace = _make_workspace(tmp_path)
     builder = ContextBuilder(workspace)
@@ -114,6 +99,7 @@ def test_execution_rules_in_system_prompt(tmp_path) -> None:
     prompt = builder.build_system_prompt()
     assert "clear user request" in prompt
     assert "execution and verification" in prompt
+    assert "Ask for confirmation when an irreversible action requires it" in prompt
 
 
 def test_execution_rules_reach_existing_workspace_soul(tmp_path) -> None:
@@ -152,14 +138,12 @@ def test_scheduling_contract_reaches_fresh_and_legacy_workspaces(tmp_path, legac
     messages = builder.build_messages(history=[], current_message="每天早上8点提醒我喝水")
     system = messages[0]["content"]
 
-    assert '"Every day at 8am, remind me to drink water" is a cron task, not a heartbeat task.' in system
-    assert "Heartbeat does not guarantee a requested time or interval." in system
-    assert "background checks with flexible timing" in system
-    assert system.count("## Scheduling") == 1
+    assert "Use `cron` for a specified time or interval, even if it repeats" in system
+    assert "Use `HEARTBEAT.md` only for flexible checks" in system
     if legacy_workspace:
         assert "Reply in Chinese." in system
         assert system.index(legacy_rule) < system.index("## Scheduling")
-        assert "even if workspace guidance describes recurring tasks as heartbeat tasks" in system
+        assert "Do not substitute heartbeat for an explicit schedule" in system
     else:
         assert "## AGENTS.md" not in system
     assert "每天早上8点提醒我喝水" in messages[-1]["content"]
@@ -167,71 +151,32 @@ def test_scheduling_contract_reaches_fresh_and_legacy_workspaces(tmp_path, legac
     assert agents_path.read_bytes() == original
 
 
-def test_default_soul_template_keeps_execution_policy_in_tool_contract() -> None:
-    soul = (pkg_files("nanobot") / "templates" / "SOUL.md").read_text(encoding="utf-8")
-    contract = (
-        pkg_files("nanobot") / "templates" / "agent" / "tool_contract.md"
-    ).read_text(encoding="utf-8")
+@pytest.mark.parametrize("include_memory", [True, False])
+def test_channel_format_follows_delivery_medium(tmp_path, include_memory) -> None:
+    builder = ContextBuilder(_make_workspace(tmp_path), reply_format_for=make_reply_format_resolver())
 
-    assert "## Execution Rules" not in soul
-    assert "clear user request" not in soul
-    assert "clear user request" in contract
-    assert "execution and verification" in contract
-    assert "Ask for confirmation when an irreversible action requires it" in contract
+    def system(channel: str | None) -> str:
+        return builder.build_system_prompt(channel=channel, include_memory=include_memory)
 
-
-def test_channel_format_hint_telegram(tmp_path) -> None:
-    workspace = _make_workspace(tmp_path)
-    builder = ContextBuilder(workspace)
-
-    prompt = builder.build_system_prompt(channel="telegram")
-    assert "Format Hint" in prompt
-    assert "messaging app" in prompt
+    generic = system(None)
+    assert system("feishu") == generic
+    assert system("sms") == system("whatsapp")
+    assert "plain text only" in system("sms")
+    formula = r"use LaTeX with `\(...\)` for inline math and `\[...\]` for display math"
+    websocket = system("websocket")
+    assert websocket.index("## Workspace") < websocket.index(formula) < websocket.index("## External Content")
+    assert formula not in generic
 
 
-def test_channel_format_hint_whatsapp(tmp_path) -> None:
-    workspace = _make_workspace(tmp_path)
-    builder = ContextBuilder(workspace)
+@pytest.mark.parametrize("disabled", [False, True])
+def test_memory_skill_is_discoverable_and_lazy_only_when_enabled(tmp_path, disabled) -> None:
+    builder = ContextBuilder(_make_workspace(tmp_path), disabled_skills=["memory"] if disabled else None)
+    system, user = builder.build_messages(history=[], current_message="$memory Find the decision")
 
-    prompt = builder.build_system_prompt(channel="whatsapp")
-    assert "Format Hint" in prompt
-    assert "plain text only" in prompt
-
-
-def test_channel_format_hint_absent_for_unknown(tmp_path) -> None:
-    workspace = _make_workspace(tmp_path)
-    builder = ContextBuilder(workspace)
-
-    prompt = builder.build_system_prompt(channel=None)
-    assert "Format Hint" not in prompt
-
-    prompt2 = builder.build_system_prompt(channel="feishu")
-    assert "Format Hint" not in prompt2
-
-
-def test_build_messages_passes_channel_to_system_prompt(tmp_path) -> None:
-    workspace = _make_workspace(tmp_path)
-    builder = ContextBuilder(workspace)
-
-    messages = builder.build_messages(
-        history=[], current_message="hi",
-        channel="telegram",
-    )
-    system = messages[0]["content"]
-    assert "Format Hint" in system
-    assert "messaging app" in system
-
-
-def test_memory_skill_is_lazy_loaded_from_skills_index(tmp_path) -> None:
-    workspace = _make_workspace(tmp_path)
-    builder = ContextBuilder(workspace)
-
-    prompt = builder.build_system_prompt()
-
-    assert "### Skill: memory" not in prompt
-    assert "**memory**" in prompt
-    assert "Search Past Events" not in prompt
-    assert "Examples (replace `keyword`)" not in prompt
+    assert "memory/wiki/index.md" in system["content"]
+    assert ("**memory**" in system["content"]) is not disabled
+    assert "Search Past Events" not in system["content"]
+    assert ("Search Past Events" in user["content"]) is not disabled
 
 
 def test_fresh_workspace_omits_default_prompt_scaffolding(tmp_path) -> None:
@@ -257,7 +202,6 @@ def test_template_memory_md_is_skipped(tmp_path) -> None:
     prompt = builder.build_system_prompt()
 
     assert "# Long-term Memory" not in prompt
-    assert "History log: memory/history.jsonl" in prompt
     assert "This file is automatically updated by nanobot" not in prompt
 
 

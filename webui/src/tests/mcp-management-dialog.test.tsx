@@ -16,6 +16,8 @@ import {
   installSettingsViewTestHooks,
   jsonResponse,
   renderSettingsView,
+  selectToolType,
+  showOnlyReadyTools,
   requestMutationMock,
   settingsPayload,
 } from "@/tests/settings-test-utils";
@@ -161,18 +163,18 @@ describe("McpManagementDialog", () => {
     });
 
     const dialog = screen.getByRole("dialog", { name: "Docs MCP" });
-    expect(within(dialog).getByRole("status", { name: "Loading tools…" })).toHaveAttribute("aria-busy", "true");
+    expect(within(dialog).getByRole("status", { name: "Loading tools" })).toHaveAttribute("aria-busy", "true");
     expect(within(dialog).queryByRole("textbox", { name: "Search tools" })).not.toBeInTheDocument();
     expect(within(dialog).queryByText("No tools available")).not.toBeInTheDocument();
 
     updateDialog(connectedPreset);
-    expect(within(dialog).queryByRole("status", { name: "Loading tools…" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("status", { name: "Loading tools" })).not.toBeInTheDocument();
     const searchDocs = within(dialog).getByRole("checkbox", { name: /search_docs/ });
     fireEvent.click(searchDocs);
     expect(searchDocs).not.toBeChecked();
 
     updateDialog({ ...connectedPreset, tool_names: [] }, "test:docs");
-    expect(within(dialog).queryByRole("status", { name: "Loading tools…" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("status", { name: "Loading tools" })).not.toBeInTheDocument();
     expect(within(dialog).getByRole("checkbox", { name: /search_docs/ })).not.toBeChecked();
     expect(within(dialog).getByRole("checkbox", { name: /write_note/ })).toBeChecked();
     expect(within(dialog).getByText("2 enabled")).toBeInTheDocument();
@@ -193,9 +195,9 @@ describe("McpManagementDialog", () => {
     });
 
     const dialog = screen.getByRole("dialog", { name: "Docs MCP" });
-    expect(within(dialog).getByRole("status", { name: "Loading tools…" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("status", { name: "Loading tools" })).toBeInTheDocument();
     updateDialog(emptyPreset);
-    expect(within(dialog).queryByRole("status", { name: "Loading tools…" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("status", { name: "Loading tools" })).not.toBeInTheDocument();
     expect(within(dialog).getByText(message)).toBeInTheDocument();
     if (error) expect(within(dialog).getByRole("alert")).toHaveTextContent(error);
     fireEvent.click(within(dialog).getByRole("button", { name: "Refresh tools" }));
@@ -272,7 +274,8 @@ describe("MCP connection draft lifecycle", () => {
       return { ok: false, status: 404, text: async () => "Not found" } as Response;
     }));
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     fireEvent.click(await screen.findByRole("button", { name: "Metabase" }));
     const dialog = await screen.findByRole("dialog", { name: "Metabase" });
     expect(within(dialog).getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
@@ -349,7 +352,8 @@ describe("MCP connection draft lifecycle", () => {
     });
 
     renderSettingsView({ initialSection: "apps" });
-    fireEvent.click(await screen.findByRole("button", { name: "MCP" }));
+    await selectToolType("MCP");
+    await showOnlyReadyTools(false);
     fireEvent.click(await screen.findByRole("button", { name: "Connect Xmind" }));
     fireEvent.click(screen.getByRole("switch", { name: "Use proxy" }));
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
@@ -496,10 +500,8 @@ function renderMcpActions() {
       state,
       featureCatalog: [],
       client,
-      token: "tok",
       getToken: () => "tok",
       t: i18n.t,
-      applyPayload: vi.fn(),
       maybeRestartHostEngine: vi.fn(),
       setPendingRestartSections: vi.fn(),
       refreshAutomations: vi.fn(),

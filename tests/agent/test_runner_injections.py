@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent.runner_helpers import make_run_spec
-from agent.session_helpers import run_session, visible_message
+from agent.session_helpers import make_agent_loop, run_session, visible_message
 from nanobot.agent.context import TranscriptInput
+from nanobot.agent.session_inbox import SessionInbox
 from nanobot.agent.tools.context import RequestContext
 from nanobot.config.schema import AgentDefaults
 from nanobot.providers.base import LLMResponse, ToolCallRequest
@@ -27,18 +28,17 @@ def _make_injection_callback(queue: asyncio.Queue):
 
 
 def _make_loop(tmp_path, *, recovery_admission=None):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.queue import MessageBus
 
     bus = MessageBus()
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
 
-    with patch("nanobot.agent.loop.ContextBuilder"), \
-         patch("nanobot.agent.loop.SubagentManager") as mock_sub_mgr:
+    with patch("nanobot.agent.loop.SubagentManager") as mock_sub_mgr:
         mock_sub_mgr.return_value.cancel_by_session = AsyncMock(return_value=0)
         mock_sub_mgr.return_value.close = AsyncMock()
-        loop = AgentLoop(
+        loop = make_agent_loop(
+            context_builder=MagicMock(workspace=tmp_path),
             bus=bus,
             provider=provider,
             workspace=tmp_path,
@@ -611,22 +611,17 @@ async def test_checkpoint2_preserves_final_response_in_history_before_followup()
     assert call_count["n"] == 2
     assert captured_messages[-1] == [
         {"role": "user", "content": "hello"},
-        {"role": "assistant", "content": "first answer"},
+        {"role": "assistant", "content": "first answer", "_meta": {"response_input_ids": []}},
         {"role": "user", "content": "follow-up question"},
     ]
-    assert [
-        {"role": message["role"], "content": message["content"]}
-        for message in result.messages
-        if message.get("role") == "assistant"
-    ] == [
-        {"role": "assistant", "content": "first answer"},
-        {"role": "assistant", "content": "second answer"},
+    assert [message for message in result.messages if message.get("role") == "assistant"] == [
+        {"role": "assistant", "content": "first answer", "_meta": {"response_input_ids": []}},
+        {"role": "assistant", "content": "second answer", "_meta": {"response_input_ids": []}},
     ]
 
 
 @pytest.mark.asyncio
 async def test_loop_injected_followup_preserves_image_media(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
 
@@ -656,7 +651,7 @@ async def test_loop_injected_followup_preserves_image_media(tmp_path):
         return LLMResponse(content="second answer", tool_calls=[], usage=None)
 
     provider.chat_stream_with_retry = chat_stream_with_retry
-    loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
     loop.tools.get_definitions = MagicMock(return_value=[])
 
     pending_queue = asyncio.Queue()
@@ -685,7 +680,6 @@ async def test_loop_injected_followup_preserves_image_media(tmp_path):
 
 @pytest.mark.asyncio
 async def test_pending_injection_resolves_its_own_runtime_context(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
     from nanobot.runtime_context import (
@@ -701,7 +695,7 @@ async def test_pending_injection_resolves_its_own_runtime_context(tmp_path):
         LLMResponse(content="first answer", tool_calls=[], usage=None),
         LLMResponse(content="second answer", tool_calls=[], usage=None),
     ])
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,
@@ -819,7 +813,6 @@ async def test_pending_injection_resolves_its_own_runtime_context(tmp_path):
 
 @pytest.mark.asyncio
 async def test_subagent_pending_injection_is_hidden_history_and_not_merged(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
     from nanobot.session.history_visibility import HIDDEN_HISTORY_META
@@ -849,7 +842,7 @@ async def test_subagent_pending_injection_is_hidden_history_and_not_merged(tmp_p
         return LLMResponse(content="second answer", tool_calls=[], usage=None)
 
     provider.chat_stream_with_retry = chat_stream_with_retry
-    loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
     loop.tools.get_definitions = MagicMock(return_value=[])
 
     payload = (
@@ -1085,13 +1078,11 @@ async def test_no_injections_flag_is_false_by_default():
 @pytest.mark.asyncio
 async def test_followup_routed_to_pending_queue(tmp_path):
     from nanobot.bus.events import InboundMessage
-    from nanobot.session.keys import UNIFIED_SESSION_KEY
 
     loop = _make_loop(tmp_path)
-    loop._unified_session = True
 
-    pending = asyncio.Queue(maxsize=20)
-    loop._pending_queues[UNIFIED_SESSION_KEY] = pending
+    pending = SessionInbox(maxsize=20)
+    loop._pending_queues.install("discord:c", pending)
 
     run_task = asyncio.create_task(loop.run())
     msg = InboundMessage(channel="discord", sender_id="u", chat_id="c", content="follow-up")
@@ -1104,73 +1095,36 @@ async def test_followup_routed_to_pending_queue(tmp_path):
 
     assert loop._active_tasks == {}
     assert queued_msg.content == "follow-up"
-    assert queued_msg.session_key == UNIFIED_SESSION_KEY
+    assert queued_msg.session_key == "discord:c"
 
 
 @pytest.mark.asyncio
 async def test_websocket_followup_is_admitted_before_recovery_queue(tmp_path):
     from nanobot.bus.events import InboundMessage
 
+    pending = SessionInbox(maxsize=20)
+
+    async def admit(_msg):
+        assert pending.empty(), "follow-up queued before recovery admission"
+        return True
+
     admission = MagicMock()
-    admission.admit = AsyncMock(return_value=True)
+    admission.admit = AsyncMock(side_effect=admit)
     loop = _make_loop(tmp_path, recovery_admission=admission)
-
-    session_key = "websocket:chat"
-    pending = asyncio.Queue(maxsize=20)
-    loop._pending_queues[session_key] = pending
-
-    run_task = asyncio.create_task(loop.run())
+    loop._pending_queues.install("websocket:chat", pending)
     msg = InboundMessage(
         channel="websocket",
         sender_id="u",
         chat_id="chat",
         content="new request",
     )
-    await loop.bus.publish_inbound(msg)
 
-    queued_msg = await asyncio.wait_for(pending.get(), timeout=2)
-    admission.admit.assert_awaited_once_with(msg)
-    assert queued_msg.content == msg.content
-    assert queued_msg.metadata["_recovery_followup_id"]
-
-    loop.stop()
-    await asyncio.wait_for(run_task, timeout=2)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("channel", ["websocket", "discord"])
-async def test_unified_followup_admits_effective_session(tmp_path, channel):
-    from nanobot.bus.events import InboundMessage
-    from nanobot.session.keys import UNIFIED_SESSION_KEY
-
-    admission = MagicMock()
-    admission.admit = AsyncMock(return_value=True)
-    loop = _make_loop(tmp_path, recovery_admission=admission)
-    loop._unified_session = True
-
-    pending = asyncio.Queue(maxsize=20)
-    loop._pending_queues[UNIFIED_SESSION_KEY] = pending
-
-    msg = InboundMessage(
-        channel=channel,
-        sender_id="u",
-        chat_id="chat",
-        content="new request",
-    )
     try:
-        # Exercise the real routing/journaling boundary to completion. This is
-        # a session-key contract, not a two-second SQLite fsync benchmark.
         await loop._dispatch_inbound(msg)
         queued_msg = pending.get_nowait()
-        admission.admit.assert_awaited_once()
-        admitted_msg = admission.admit.await_args.args[0]
-        assert admitted_msg.session_key == UNIFIED_SESSION_KEY
-        assert queued_msg.session_key == UNIFIED_SESSION_KEY
+        admission.admit.assert_awaited_once_with(msg)
         assert queued_msg.content == msg.content
-        if channel == "websocket":
-            assert queued_msg.metadata["_recovery_followup_id"]
-        else:
-            assert queued_msg.metadata == msg.metadata
+        assert queued_msg.metadata["_recovery_followup_id"]
     finally:
         await loop.aclose()
 
@@ -1184,8 +1138,8 @@ async def test_mid_turn_subagent_result_does_not_resolve_a_new_turn_route(tmp_pa
     loop.turn_delivery_factory.route_policy = route_policy
 
     session_key = "websocket:chat-1"
-    pending = asyncio.Queue(maxsize=20)
-    loop._pending_queues[session_key] = pending
+    pending = SessionInbox(maxsize=20)
+    loop._pending_queues.install(session_key, pending)
 
     run_task = asyncio.create_task(loop.run())
     msg = InboundMessage(
@@ -1213,7 +1167,6 @@ async def test_mid_turn_subagent_result_does_not_resolve_a_new_turn_route(tmp_pa
 
 @pytest.mark.asyncio
 async def test_pending_queue_batches_full_snapshot_before_first_model_call(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
 
@@ -1229,7 +1182,7 @@ async def test_pending_queue_batches_full_snapshot_before_first_model_call(tmp_p
         return LLMResponse(content=f"answer-{call_count['n']}", tool_calls=[], usage=None)
 
     provider.chat_stream_with_retry = chat_stream_with_retry
-    loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
     loop.tools.get_definitions = MagicMock(return_value=[])
 
     pending_queue = asyncio.Queue()
@@ -1273,7 +1226,6 @@ async def test_pending_queue_batches_full_snapshot_before_first_model_call(tmp_p
 
 @pytest.mark.asyncio
 async def test_pending_queue_snapshot_excludes_messages_arriving_during_conversion(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
 
@@ -1290,7 +1242,7 @@ async def test_pending_queue_snapshot_excludes_messages_arriving_during_conversi
         )
 
     provider.chat_stream_with_retry = chat_stream_with_retry
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,
@@ -1346,14 +1298,13 @@ async def test_pending_queue_snapshot_excludes_messages_arriving_during_conversi
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_conversion", [False, True])
 async def test_pending_snapshot_rolls_back_before_later_arrivals(tmp_path, cancel_conversion):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
 
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="answer"))
-    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
     loop.tools.get_definitions = MagicMock(return_value=[])
     pending = asyncio.Queue()
     contents = ["before", "bad", "after"]
@@ -1403,14 +1354,13 @@ async def test_pending_snapshot_rolls_back_before_later_arrivals(tmp_path, cance
 
 @pytest.mark.asyncio
 async def test_persistent_conversion_error_does_not_drop_later_session_inputs(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
     from nanobot.bus.runtime_events import TurnCompleted
 
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
-    loop = AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
     loop.tools.get_definitions = MagicMock(return_value=[])
     completions = []
     loop.bus.subscribe(completions.append, TurnCompleted)
@@ -1510,7 +1460,6 @@ async def test_busy_session_burst_reaches_next_model_call_as_one_ordered_batch(
 ):
     from loguru import logger
 
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
     from nanobot.session.manager import SessionPolicy
@@ -1535,7 +1484,7 @@ async def test_busy_session_burst_reaches_next_model_call_as_one_ordered_batch(
         return LLMResponse(content="batch answer", tool_calls=[], usage=None)
 
     provider.chat_stream_with_retry = chat_stream_with_retry
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,
@@ -1612,7 +1561,7 @@ async def test_session_worker_processes_leftovers_without_republishing(tmp_path)
 
     loop = _make_loop(tmp_path)
     session_key = "cli:c"
-    pending = asyncio.Queue()
+    pending = SessionInbox()
     processed: list[str] = []
 
     async def _process_message(msg, **_kwargs):
@@ -1627,7 +1576,7 @@ async def test_session_worker_processes_leftovers_without_republishing(tmp_path)
             chat_id="c",
             content=content,
         ))
-    loop._pending_queues[session_key] = pending
+    loop._pending_queues.install(session_key, pending)
 
     await loop._run_session_queue(session_key, pending)
 
@@ -2061,3 +2010,99 @@ async def test_error_path_is_not_stopped_by_an_arbitrary_injection_cap():
 
     assert result.had_injections is True
     assert call_count["n"] == 8
+
+
+@pytest.mark.asyncio
+async def test_cancelling_input_conversion_preserves_other_concurrent_run(tmp_path):
+    from nanobot.agent.tools.context import current_request_context, request_context
+    from nanobot.bus.events import InboundMessage
+    from nanobot.bus.queue import MessageBus
+
+    provider = MagicMock(aclose=AsyncMock())
+    provider.get_default_model.return_value = "test-model"
+    requests = []
+
+    async def respond(*, messages, **kwargs):
+        requests.append((current_request_context().session_key, [dict(row) for row in messages]))
+        # Stop the first execution while the second is inside its model request.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert current_request_context().session_key == "cli:second"
+        return LLMResponse(content="second run finished")
+
+    provider.chat_stream_with_retry = respond
+    loop = make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    loop.tools.get_definitions = MagicMock(return_value=[])
+    conversion_started = asyncio.Event()
+    never_release = asyncio.Event()
+    prepared_for = []
+
+    async def prepare_context(request):
+        prepared_for.append((request.session_key, request.original_user_text))
+        assert current_request_context().session_key == request.session_key
+        if request.original_user_text == "first private input":
+            conversion_started.set()
+            await never_release.wait()
+        return None
+
+    loop.register_runtime_context_provider(prepare_context)
+    runtime = loop.llm_runtime()
+    first, second = asyncio.Queue(), asyncio.Queue()
+    for content in ["first private input", "first tail"]:
+        first.put_nowait(InboundMessage("cli", "u", "first", content))
+    for content in ["second input", "second tail"]:
+        second.put_nowait(InboundMessage("cli", "u", "second", content))
+    outer = RequestContext(channel="test", chat_id="outer", session_key="test:outer")
+    restored = []
+
+    async def first_run():
+        try:
+            return await loop._run_agent_loop(
+                TranscriptInput(history=[{"role": "user", "content": "first root"}], current_message=None),
+                runtime=runtime,
+                request_context=RequestContext(channel="cli", chat_id="first", session_key="cli:first", runtime=runtime),
+                pending_queue=first,
+            )
+        finally:
+            restored.append(current_request_context())
+
+    task = None
+    try:
+        with request_context(outer):
+            task = asyncio.create_task(first_run())
+            await asyncio.wait_for(conversion_started.wait(), timeout=5)
+            first.put_nowait(InboundMessage("cli", "u", "first", "first later arrival"))
+            result = await loop._run_agent_loop(
+                TranscriptInput(history=[{"role": "user", "content": "second root"}], current_message=None),
+                runtime=runtime,
+                request_context=RequestContext(channel="cli", chat_id="second", session_key="cli:second", runtime=runtime),
+                pending_queue=second,
+            )
+            assert current_request_context() is outer
+
+        assert result.final_content == "second run finished"
+        assert restored == [outer]
+        assert [first.get_nowait().content for _ in range(first.qsize())] == [
+            "first private input", "first tail", "first later arrival",
+        ]
+        assert second.empty()
+        assert prepared_for == [
+            ("cli:first", "first private input"),
+            ("cli:second", "second input"),
+            ("cli:second", "second tail"),
+        ]
+        assert len(requests) == 1
+        key, messages = requests[0]
+        assert key == "cli:second"
+        assert [visible_message(row)["content"] for row in messages if row["role"] == "user"] == [
+            "second root\n\nsecond input\n\nsecond tail",
+        ]
+        assert [visible_message(row)["content"] for row in result.messages if row["role"] == "user"] == [
+            "second root", "second input", "second tail",
+        ]
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await loop.aclose()

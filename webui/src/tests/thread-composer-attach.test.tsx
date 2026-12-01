@@ -8,9 +8,10 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
+import { ToastProvider } from "@/components/ui/toast";
 import { ComposerDraftStore } from "@/lib/composer-draft";
 import type { EncodeResponse } from "@/lib/imageEncode";
 import type { WebUIIngressLimits } from "@/lib/types";
@@ -87,6 +88,56 @@ beforeEach(() => {
 });
 
 describe("ThreadComposer — attachments", () => {
+  it.each([false, true])("keeps a blocked image draft and opens the preset (active turn: %s)", async (isStreaming) => {
+    const file = pngFile("screenshot.png");
+    encodeImage.mockResolvedValueOnce(resolveReady(file));
+    const onSend = vi.fn();
+    const onInspectImagePreset = vi.fn();
+    const renderComposer = (imageInputBlocked: boolean, active = false) => (
+      <ThreadComposer isStreaming={active} {...{ onSend, imageInputBlocked, onInspectImagePreset }} />
+    );
+    const { rerender } = render(renderComposer(true, isStreaming), { wrapper: ToastProvider });
+    const textarea = screen.getByLabelText(/message input/i);
+    const input = textarea.closest("form")!.querySelector('input[type="file"]')!;
+    await act(async () => fireEvent.change(input, { target: { files: [file] } }));
+    fireEvent.change(textarea, { target: { value: "Please describe this" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Image input is off for this preset");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea).toHaveValue("Please describe this");
+    expect(screen.getByTestId("composer-chip")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "View preset" }));
+    expect(onInspectImagePreset).toHaveBeenCalledOnce();
+
+    rerender(renderComposer(false));
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("Please describe this", [expect.objectContaining({
+      preview: expect.objectContaining({ name: file.name, kind: "image" }),
+    })], undefined);
+  });
+
+  it("pauses an already queued image when the next preset cannot process it", async () => {
+    const file = pngFile("queued.png");
+    encodeImage.mockResolvedValueOnce(resolveReady(file));
+    const onSend = vi.fn();
+    const { rerender } = render(<ThreadComposer isStreaming onSend={onSend} />, { wrapper: ToastProvider });
+    const textarea = screen.getByLabelText(/message input/i);
+    const input = textarea.closest("form")!.querySelector('input[type="file"]')!;
+    await act(async () => fireEvent.change(input, { target: { files: [file] } }));
+    fireEvent.change(textarea, { target: { value: "Queued with image" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    const queue = screen.getByRole("group", { name: "Waiting to send" });
+    expect(queue).toHaveTextContent("Queued with image");
+
+    rerender(<ThreadComposer imageInputBlocked onSend={onSend} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Image input is off for this preset");
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.click(within(queue).getByRole("button", { name: "Edit message" }));
+    expect(textarea).toHaveValue("Queued with image");
+    expect(screen.getByTestId("composer-chip")).toBeVisible();
+  });
+
   it("previews a picked image with size details on hover and includes its data url on send", async () => {
     const user = userEvent.setup();
     const file = pngFile("a.png", 100);
@@ -149,11 +200,11 @@ describe("ThreadComposer — attachments", () => {
     expect(onSend.mock.calls[0][1].map((attachment: { media: { name: string } }) => attachment.media.name)).toEqual([first.name]);
   });
 
-  it("attaches a picked PDF and includes its data url on send", async () => {
+  it("attaches and sends a PDF even when the preset does not accept images", async () => {
     const file = pdfFile();
     const onSend = vi.fn();
 
-    render(<ThreadComposer onSend={onSend} />);
+    render(<ThreadComposer onSend={onSend} imageInputBlocked />);
 
     const input = screen
       .getByLabelText(/message input/i)
@@ -216,7 +267,7 @@ describe("ThreadComposer — attachments", () => {
     const file = new File([], "empty.csv", { type: "application/vnd.ms-excel" });
     const onSend = vi.fn();
 
-    render(<ThreadComposer onSend={onSend} />);
+    render(<ThreadComposer onSend={onSend} />, { wrapper: ToastProvider });
 
     const input = screen
       .getByLabelText(/message input/i)
@@ -227,7 +278,9 @@ describe("ThreadComposer — attachments", () => {
       fireEvent.change(input, { target: { files: [file] } });
     });
 
-    expect(screen.getByText("Empty files cannot be attached")).toBeInTheDocument();
+    const alert = screen.getByRole("alert");
+    expect(alert.closest("[data-toast-tone=error]")).not.toBeNull();
+    expect(alert).toHaveTextContent("Empty files cannot be attached");
     expect(screen.queryByTestId("composer-chip")).not.toBeInTheDocument();
     expect(encodeImage).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
@@ -236,7 +289,7 @@ describe("ThreadComposer — attachments", () => {
   it("rejects an oversized document before adding a chip", async () => {
     const file = pdfFile("oversized.pdf", 6 * 1024 * 1024 + 1);
 
-    render(<ThreadComposer onSend={vi.fn()} />);
+    render(<ThreadComposer onSend={vi.fn()} />, { wrapper: ToastProvider });
 
     const input = screen
       .getByLabelText(/message input/i)
@@ -286,6 +339,7 @@ describe("ThreadComposer — attachments", () => {
         onSend={vi.fn()}
         ingressLimits={ingressLimits({ maxTotalBytes: 700 * 1024 })}
       />,
+      { wrapper: ToastProvider },
     );
 
     const input = screen
@@ -310,6 +364,7 @@ describe("ThreadComposer — attachments", () => {
         onSend={onSend}
         ingressLimits={ingressLimits({ maxTextBytes: 4 })}
       />,
+      { wrapper: ToastProvider },
     );
 
     const textarea = screen.getByLabelText(/message input/i);
@@ -391,7 +446,7 @@ describe("ThreadComposer — attachments", () => {
     });
 
     expect(screen.getByRole("img", { name: "slow.png" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Encoding…")).toBeInTheDocument();
+    expect(screen.getByLabelText("Encoding")).toBeInTheDocument();
     const textarea = screen.getByLabelText(/message input/i);
     fireEvent.change(textarea, { target: { value: "hello" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
@@ -444,6 +499,63 @@ describe("local attachment paths and video ingress", () => {
   const local = { path: "C:\\project\\my clip.mp4", name: "my clip.mp4", size: 12,
     mime: "video/mp4", kind: "video" as const, url: "/api/media/sig/local" };
 
+  it("binds two same-named files at their paste sites even when the second is inserted first in the sentence", async () => {
+    const onSend = vi.fn();
+    const inspect = async (path: string) => ({
+      path, name: "chart.png", kind: "image" as const, mime: "image/png", size: 12, url: "",
+    });
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={inspect} />);
+    const input = screen.getByLabelText(/message input/i) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Edit ; keep ." } });
+    for (const [offset, path] of [[12, "./before/chart.png"], [5, "./after/chart.png"]] as const) {
+      input.setSelectionRange(offset, offset);
+      await act(async () => { fireEvent.paste(input, { clipboardData: { items: [], getData: () => path } }); });
+    }
+    expect(input).toHaveValue("Edit chart.png; keep chart.png.");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend.mock.calls[0][0]).toBe("Edit [Image #2: chart.png]; keep [Image #1: chart.png].");
+    expect(onSend.mock.calls[0][1].map((item: { media: { path: string } }) => item.media.path))
+      .toEqual(["./before/chart.png", "./after/chart.png"]);
+  });
+
+  it("removing one namesake drops only its own inline reference and keeps a typed filename literal", async () => {
+    const onSend = vi.fn();
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={async (path) => ({
+      path, name: "report.csv", kind: "file", mime: "text/csv", url: "", size: 12,
+    })} />);
+    const input = screen.getByLabelText("Message input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Literal report.csv; old: ; new: ." } });
+    for (const [before, path] of [["; new:", "./old/report.csv"], [".", "./new/report.csv"]]) {
+      const offset = input.value.lastIndexOf(before);
+      input.setSelectionRange(offset, offset);
+      await act(async () => { fireEvent.paste(input, { clipboardData: { items: [], getData: () => path } }); });
+    }
+    fireEvent.click(within(screen.getAllByTestId("composer-chip")[0]).getByRole("button", { name: "Remove attachment" }));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend.mock.calls[0][0]).toBe("Literal report.csv; old: ; new: [File #1: report.csv].");
+    expect(onSend.mock.calls[0][1][0].media.path).toBe("./new/report.csv");
+  });
+
+  it("keeps earlier references when the caret moves before a later path inspection finishes", async () => {
+    const onSend = vi.fn();
+    let finish!: () => void;
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={async path => {
+      if (path.includes("edit/")) await new Promise<void>(resolve => { finish = resolve; });
+      return { path, name: "chart.png", kind: "image", mime: "image/png", url: "", size: 12 };
+    }} />);
+    const input = screen.getByLabelText("Message input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Keep ; edit ." } });
+    for (const [offset, path] of [[5, "./keep/chart.png"], [21, "./edit/chart.png"]] as const) {
+      input.setSelectionRange(offset, offset);
+      await act(async () => { fireEvent.paste(input, { clipboardData: { items: [], getData: () => path } }); });
+    }
+    input.setSelectionRange(0, 0);
+    await act(async () => finish());
+    expect(input.selectionStart).toBe(0);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend.mock.calls[0][0]).toBe("Keep [Image #1: chart.png]; edit [Image #2: chart.png].");
+  });
+
   it("leaves a path pasted into a bang command as Shell text", () => {
     const inspect = vi.fn().mockResolvedValue(local);
     render(<ThreadComposer onSend={vi.fn()} onInspectAttachment={inspect} />);
@@ -454,6 +566,20 @@ describe("local attachment paths and video ingress", () => {
     fireEvent(input, event);
     expect(event.defaultPrevented).toBe(false);
     expect(inspect).not.toHaveBeenCalled();
+  });
+
+  it("undoing a pending paste leaves an identical typed path as plain text", async () => {
+    let finish!: (file: typeof local) => void;
+    const onSend = vi.fn();
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={() => new Promise(resolve => { finish = resolve; })} />);
+    const input = screen.getByLabelText("Message input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: local.path + " stays literal" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.paste(input, { clipboardData: { items: [], getData: () => local.path } });
+    fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+    await act(async () => finish(local));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith(local.path + " stays literal", undefined, undefined);
   });
 
   it("keeps a pending path literal when its draft becomes a bang command", async () => {
@@ -469,6 +595,23 @@ describe("local attachment paths and video ingress", () => {
     expect(onSend).toHaveBeenCalledWith(`!${local.path}`, undefined, { sideChannel: true, userShell: true });
   });
 
+  it("undoing chip removal restores plain text, not a reference that can revive on reattachment", async () => {
+    const onSend = vi.fn();
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={async () => local} />);
+    const input = screen.getByLabelText("Message input") as HTMLTextAreaElement;
+    const paste = async () => act(async () => { fireEvent.paste(input, { clipboardData: { items: [], getData: () => local.path } }); });
+    fireEvent.change(input, { target: { value: "First: , second: ." } });
+    input.setSelectionRange(7, 7);
+    await paste();
+    fireEvent.click(within(screen.getByTestId("composer-chip")).getByRole("button", { name: "Remove attachment" }));
+    fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+    expect(input).toHaveValue("First: my clip.mp4, second: .");
+    input.setSelectionRange(input.value.length - 1, input.value.length - 1);
+    await paste();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend.mock.calls[0][0]).toBe("First: my clip.mp4, second: [Video #1: my clip.mp4].");
+  });
+
   it("confirms a large pasted video path and sends only the borrowed reference", async () => {
     const inspect = vi.fn().mockResolvedValue({ ...local, size: 64 * 1024 * 1024 + 1 });
     const onSend = vi.fn();
@@ -478,7 +621,7 @@ describe("local attachment paths and video ingress", () => {
     (input as HTMLTextAreaElement).setSelectionRange(10, 10);
     fireEvent.paste(input, { clipboardData: { items: [], getData: () => '"C:\\project\\my clip.mp4"' } });
     await waitFor(() => expect(screen.getByRole("button", { name: "my clip.mp4" })).toBeInTheDocument());
-    expect(input).toHaveValue("keep this ");
+    expect(input).toHaveValue("keep this my clip.mp4");
     expect(inspect).toHaveBeenCalledWith(local.path);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onSend.mock.calls[0][1][0].media).toEqual({ path: local.path, name: local.name });
@@ -495,9 +638,9 @@ describe("local attachment paths and video ingress", () => {
     fireEvent.change(input, { target: { value: typed, selectionStart: typed.length } });
     await act(async () => complete(local));
     await screen.findByTestId("composer-chip");
-    expect(input).toHaveValue(edit === "append" ? " describe it" : "请看 ");
+    expect(input).toHaveValue(typed.replace(local.path, local.name));
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(onSend.mock.calls[0][0]).toBe(edit === "append" ? "describe it" : "请看");
+    expect(onSend.mock.calls[0][0]).toBe(typed.replace(local.path, "[Video #1: my clip.mp4]"));
     expect(onSend.mock.calls[0][1][0].media).toEqual({ path: local.path, name: local.name });
   });
 
@@ -539,7 +682,7 @@ describe("local attachment paths and video ingress", () => {
     expect(screen.queryByTestId("composer-chip")).not.toBeInTheDocument();
     fireEvent.compositionEnd(input);
     await screen.findByTestId("composer-chip");
-    expect(input).toHaveValue("你");
+    expect(input).toHaveValue("my clip.mp4你");
   });
 
   it("ignores an inspection reply after the workspace scope changes", async () => {
@@ -556,6 +699,8 @@ describe("local attachment paths and video ingress", () => {
   });
 
   it("keeps mixed local and uploaded attachment order across draft remounts", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    onTestFinished(() => revoke.mockRestore());
     encodeImage.mockImplementation(async (file) => resolveReady(file));
     const firstLocal = { ...local, path: "C:\\project\\first.png", name: "first.png", kind: "image" as const, mime: "image/png" };
     const lastLocal = { ...firstLocal, path: "C:\\project\\last.png", name: "last.png" };
@@ -568,7 +713,8 @@ describe("local attachment paths and video ingress", () => {
     fireEvent.paste(input, { clipboardData: { items: [], getData: () => firstLocal.path } });
     await screen.findByRole("img", { name: firstLocal.name });
     fireEvent.change(input.closest("form")!.querySelector('input[type="file"]')!, { target: { files: [pngFile("middle.png")] } });
-    await screen.findByRole("img", { name: "middle.png" });
+    const upload = await screen.findByRole("img", { name: "middle.png" });
+    const originalPreview = upload.getAttribute("src");
     fireEvent.paste(input, { clipboardData: { items: [], getData: () => lastLocal.path } });
     await screen.findByRole("img", { name: lastLocal.name });
     fireEvent.change(input, { target: { value: "compare the first, second and third images" } });
@@ -577,6 +723,8 @@ describe("local attachment paths and video ingress", () => {
       "first.png", "middle.png", "last.png",
     ]);
     view.unmount();
+    expect(revoke).toHaveBeenCalledWith(originalPreview);
+    expect(revoke).not.toHaveBeenCalledWith(firstLocal.url);
     render(composer());
     await waitFor(() => expect(screen.getByRole("button", { name: /send message/i })).toBeEnabled());
     fireEvent.keyDown(screen.getByLabelText(/message input/i), { key: "Enter" });
@@ -586,17 +734,29 @@ describe("local attachment paths and video ingress", () => {
   });
 
   it.each([
+    [400, "Unsupported attachment MIME"],
     [404, "file not found"],
     [403, "file is outside the current workspace"],
-  ] as const)("retains pasted text on %s, showing only actionable errors", async (status, message) => {
-    const inspect = vi.fn().mockRejectedValue(Object.assign(new Error(message), { status }));
-    render(<ThreadComposer onSend={vi.fn()} onInspectAttachment={inspect} />);
-    const input = screen.getByLabelText(/message input/i);
-    fireEvent.paste(input, { clipboardData: { items: [], getData: () => "./missing.mp4" } });
+    [null, "gateway request timed out"],
+  ] as const)("silently retains pasted text when inspection fails (%s)", async (status, message) => {
+    let reject!: (error: Error) => void;
+    const inspect = vi.fn(() => new Promise<typeof local>((_, fail) => { reject = fail; }));
+    const onSend = vi.fn();
+    const path = "C:\\project\\example.py";
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={inspect} />);
+    const input = screen.getByLabelText(/message input/i) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Read OLD, please" } });
+    input.setSelectionRange(5, 8);
+    fireEvent.paste(input, { clipboardData: { items: [], getData: () => path } });
+    expect(inspect).toHaveBeenCalledWith(path);
+    expect(input).toHaveValue(`Read ${path}, please`);
+    fireEvent.change(input, { target: { value: `Read ${path}, please quickly` } });
+    await act(async () => reject(Object.assign(new Error(message), { status })));
     await waitFor(() => expect(screen.getByRole("button", { name: /send message/i })).toBeEnabled());
-    expect(input).toHaveValue("./missing.mp4");
-    if (status === 404) expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    else expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(input).toHaveValue(`Read ${path}, please quickly`);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith(`Read ${path}, please quickly`, undefined, undefined);
     for (const text of ["some pasted text", "look at ./missing.mp4 please", "https://host/clip.mp4", "const path = './clip.mp4'", "line one\n./clip.mp4"]) {
       fireEvent.paste(input, {
         clipboardData: {
@@ -618,6 +778,24 @@ describe("local attachment paths and video ingress", () => {
     expect(encodeImage).not.toHaveBeenCalled();
   });
 
+  it("keeps the path as text when the local attachment quota is full", async () => {
+    const second = { ...local, path: "C:\\project\\second.mp4", name: "second.mp4" };
+    const inspect = vi.fn().mockResolvedValueOnce(local).mockResolvedValueOnce(second);
+    const onSend = vi.fn();
+    render(<ThreadComposer onSend={onSend} onInspectAttachment={inspect} />);
+    const input = screen.getByLabelText(/message input/i);
+    fireEvent.paste(input, { clipboardData: { items: [], getData: () => local.path } });
+    await screen.findByRole("button", { name: local.name });
+    fireEvent.paste(input, { clipboardData: { items: [], getData: () => second.path } });
+    await waitFor(() => expect(screen.getByRole("button", { name: /send message/i })).toBeEnabled());
+    expect(input).toHaveValue(local.name + second.path);
+    expect(screen.getAllByTestId("composer-chip")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend.mock.calls[0][0]).toBe("[Video #1: my clip.mp4]" + second.path);
+    expect(onSend.mock.calls[0][1][0].media).toEqual({ path: local.path, name: local.name });
+  });
+
   it("does not charge large local documents against a picked document's upload budget", async () => {
     const onSend = vi.fn();
     const document = { ...local, path: "C:\\project\\large.pdf", name: "large.pdf", mime: "application/pdf", kind: "file" as const, size: 64 * 1024 * 1024 + 1 };
@@ -629,7 +807,7 @@ describe("local attachment paths and video ingress", () => {
     fireEvent.change(picker, { target: { files: [pdfFile("upload.pdf", 8)] } });
     await waitFor(() => expect(screen.getByRole("button", { name: /send message/i })).toBeEnabled());
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(onSend).toHaveBeenCalledWith("", [
+    expect(onSend).toHaveBeenCalledWith("[File #1: large.pdf]", [
       expect.objectContaining({ media: { path: document.path, name: document.name } }),
       expect.objectContaining({ media: expect.objectContaining({ name: "upload.pdf", data_url: expect.any(String) }) }),
     ], undefined);
@@ -637,7 +815,7 @@ describe("local attachment paths and video ingress", () => {
 
   it("explains the size and limit of a rejected browser video without losing the draft", () => {
     const onSend = vi.fn();
-    render(<ThreadComposer onSend={onSend} />);
+    render(<ThreadComposer onSend={onSend} />, { wrapper: ToastProvider });
     const input = screen.getByLabelText(/message input/i);
     fireEvent.change(input, { target: { value: "keep this text" } });
     const file = new File([new Uint8Array(21 * 1024 * 1024)], "large.mp4", { type: "video/mp4" });

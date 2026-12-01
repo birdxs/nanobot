@@ -24,9 +24,12 @@ describe("Workspace project picker", () => {
   it.each(["pointer", "keyboard"])("restores the opening focus context after %s entry and Escape", async (entry) => {
     const user = userEvent.setup();
     const onChange = vi.fn();
-    render(<WorkspaceProjectPicker scope={scope} defaultScope={scope} controls={catalog.controls} onBrowseDirectories={vi.fn().mockResolvedValue(directory)} onChange={onChange} />);
+    render(<><input aria-label="Draft" /><WorkspaceProjectPicker scope={scope} defaultScope={scope} controls={catalog.controls} onBrowseDirectories={vi.fn().mockResolvedValue(directory)} onChange={onChange} /></>);
     const trigger = screen.getByRole("button", { name: "Switch directory" });
-    if (entry === "pointer") await user.click(trigger);
+    if (entry === "pointer") {
+      await user.click(screen.getByRole("textbox", { name: "Draft" }));
+      await user.click(trigger);
+    }
     else {
       act(() => trigger.focus());
       await user.keyboard("{Enter}");
@@ -37,7 +40,7 @@ describe("Workspace project picker", () => {
     // FocusScope restores focus in a task after its exit cleanup.
     await act(() => new Promise(resolve => setTimeout(resolve, 0)));
     if (entry === "keyboard") expect(trigger).toHaveFocus();
-    else expect(trigger).not.toHaveFocus();
+    else expect(screen.getByRole("textbox", { name: "Draft" })).toHaveFocus();
     expect(onChange).not.toHaveBeenCalled();
   });
 
@@ -452,7 +455,9 @@ describe("Workspace project picker", () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
     const favorites = [{ name: "beta", path: "/srv/beta" }];
-    const onFavorite = vi.fn().mockResolvedValueOnce(favorites).mockRejectedValueOnce(new Error("disk full")).mockResolvedValueOnce([]);
+    let reject!: (error: Error) => void;
+    const onFavorite = vi.fn().mockResolvedValueOnce(favorites)
+      .mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; })).mockResolvedValueOnce([]);
     render(<WorkspaceProjectPicker scope={scope} defaultScope={scope} controls={catalog.controls} onLoadProjects={vi.fn().mockResolvedValue({ ...catalog, controls: { ...catalog.controls, can_manage_favorites: true } })} onFavoriteProject={onFavorite} onChange={onChange} />);
     await user.click(screen.getByRole("button", { name: "Switch directory" }));
     await user.click(await screen.findByRole("button", { name: "Pin beta" }));
@@ -465,6 +470,9 @@ describe("Workspace project picker", () => {
     expect(screen.getByRole("combobox")).toHaveFocus();
     expect(onChange).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Unpin beta" }));
+    expect(within(recentSection).getByRole("button", { name: "Pin beta" })).toBeDisabled();
+    expect(within(favoriteSection).queryByRole("button", { name: "/srv/beta" })).not.toBeInTheDocument();
+    await act(async () => reject(new Error("disk full")));
     expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
     await user.click(screen.getByRole("button", { name: "Unpin beta" }));
     expect(await screen.findByRole("button", { name: "Pin beta" })).toHaveAttribute("aria-pressed", "false");

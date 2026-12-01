@@ -1,12 +1,13 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { X } from "lucide-react";
+import { X } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import {
   modalOverlayClassName,
   modalSurfaceClassName,
 } from "@/components/ui/floating-surface";
+import { useOverlaySurfaceRef } from "@/lib/dom-overlays";
 import { cn } from "@/lib/utils";
 import { FloatingPortalContext } from "@/components/ui/floating-portal";
 
@@ -43,10 +44,11 @@ const DialogPositionedContent = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
     contained?: boolean;
     positionerStyle?: React.CSSProperties;
-    placement?: "center" | "bottom";
+    placement?: "center" | "top" | "bottom";
     overlayClassName?: string;
   }
 >(({ contained, positionerStyle, placement, overlayClassName, ...props }, ref) => {
+  const surfaceRef = useOverlaySurfaceRef("dialog", ref);
   const Overlay = contained ? "div" : DialogOverlay;
   return <Overlay data-dialog-backdrop {...(contained ? {} : { forceMount: true })} className={cn(contained && "absolute inset-0 z-50", overlayClassName)}>
   <div className={cn("fixed inset-0 z-50 flex items-start justify-center overscroll-contain", placement === "bottom" ? "overflow-clip" : "overflow-y-auto p-4", contained && "absolute")} style={{
@@ -55,7 +57,7 @@ const DialogPositionedContent = React.forwardRef<
     bottom: "auto",
     ...(contained ? { top: 0, height: "100%" } : positionerStyle),
   }}>
-    <DialogPrimitive.Content ref={ref} {...props} />
+    <DialogPrimitive.Content ref={surfaceRef} {...props} />
   </div>
   </Overlay>;
 });
@@ -68,7 +70,7 @@ interface DialogContentProps
   overlayClassName?: string;
   layoutAnchor?: HTMLElement | null;
   centerInLayoutAnchor?: boolean;
-  placement?: "center" | "bottom";
+  placement?: "center" | "top" | "bottom";
 }
 
 const DialogContent = React.forwardRef<
@@ -211,8 +213,10 @@ const DialogContent = React.forwardRef<
             modalSurfaceClassName,
             "relative grid w-full max-w-lg gap-4 p-6 duration-200 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 motion-reduce:data-[state=open]:animate-none motion-reduce:data-[state=closed]:animate-none",
             placement === "bottom"
-              ? "mt-auto max-h-[85dvh] overflow-y-auto overscroll-contain rounded-t-modal pb-[max(1rem,env(safe-area-inset-bottom))] data-[state=open]:slide-in-from-bottom-full data-[state=closed]:slide-out-to-bottom-full ease-[cubic-bezier(0.2,0,0,1)] duration-300"
-              : "my-auto origin-center rounded-modal data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
+              ? "mt-auto max-h-[85dvh] overflow-y-auto overscroll-contain rounded-t-modal pb-[max(1rem,env(safe-area-inset-bottom))] data-[state=open]:slide-in-from-bottom-full data-[state=closed]:slide-out-to-bottom-full [animation-timing-function:cubic-bezier(0.2,0,0,1)] duration-300"
+              : placement === "top"
+                ? "mb-auto mt-[min(11vh,5.5rem)] origin-center rounded-modal data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95"
+                : "my-auto origin-center rounded-modal data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
             className,
             placement === "bottom" && "pt-9 transition-none",
           )}

@@ -1,8 +1,9 @@
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast, overload
+from typing import Any, TypeVar, cast, overload
 
 from pydantic import BaseModel, ValidationError
 from pydantic_settings import SettingsError
@@ -34,20 +35,22 @@ def get_config_path() -> Path:
 
 
 def load_config(config_path: Path | None = None) -> Config:
-    """
-    Load configuration from file or create default.
+    """Read runtime settings, including environment-only installations."""
+    return _load_config(config_path or get_config_path(), Config)[0]
 
-    Args:
-        config_path: Optional path to config file. Uses default if not provided.
 
-    Returns:
-        Loaded configuration object.
-    """
-    path = config_path or get_config_path()
+def load_config_for_setup(config_path: Path | None = None) -> tuple[Config, bool]:
+    """Return the profile and whether setup is creating it rather than loading it."""
+    return _load_config(config_path or get_config_path(), Config.for_new_profile)
 
-    if not path.exists():
+
+def _load_config(path: Path, if_missing: Callable[[], Config]) -> tuple[Config, bool]:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
         try:
-            config = Config()
+            config = if_missing()
         except SettingsError as exc:
             raise ConfigLoadError(
                 path,
@@ -66,11 +69,7 @@ def load_config(config_path: Path | None = None) -> Config:
             ) from exc
         config.bind_source_path(path)
         _apply_ssrf_whitelist(config)
-        return config
-
-    try:
-        with path.open(encoding="utf-8") as handle:
-            data = json.load(handle)
+        return config, True
     except json.JSONDecodeError as exc:
         raise ConfigLoadError(
             path,
@@ -122,7 +121,7 @@ def load_config(config_path: Path | None = None) -> Config:
 
     config.bind_source_path(path)
     _apply_ssrf_whitelist(config)
-    return config
+    return config, False
 
 
 def _apply_ssrf_whitelist(config: Config) -> None:
@@ -180,14 +179,15 @@ def merge_missing_defaults(existing: object, defaults: object) -> object:
 
 
 _ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ConfigValue = TypeVar("_ConfigValue")
 
 
 def resolve_config_env_vars(
-    config: Config,
+    config: _ConfigValue,
     *,
     config_path: Path | None = None,
-) -> Config:
-    """Return *config* with ``${VAR}`` env-var references resolved.
+) -> _ConfigValue:
+    """Return a config or config subtree with ``${VAR}`` references resolved.
 
     Walks in place so fields declared with ``exclude=True`` survive;
     returns the same instance when no references are present.

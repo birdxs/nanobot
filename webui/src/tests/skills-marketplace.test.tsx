@@ -1,3 +1,4 @@
+import { useState, type ComponentProps } from "react";
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -32,10 +33,18 @@ vi.mock("@/lib/api", async (importOriginal) => {
 
 const client = {} as NanobotClient;
 
+function MarketplaceTestView(props: Omit<ComponentProps<typeof SkillsMarketplace>, "query" | "provider">) {
+  const [query, setQuery] = useState("");
+  return <>
+    <input aria-label="Search skills" value={query} onChange={(event) => setQuery(event.target.value)} />
+    <SkillsMarketplace {...props} query={query} provider="all" />
+  </>;
+}
+
 function marketplace(token: string) {
   return (
     <ClientProvider client={client} token={token}>
-      <SkillsMarketplace
+      <MarketplaceTestView
         installedSkills={[]}
         installing=""
         onInstallingChange={() => {}}
@@ -60,7 +69,7 @@ describe("useSkills", () => {
     }
     render(<ClientProvider client={client} token="tok"><Catalog /></ClientProvider>);
 
-    expect(screen.getByRole("status", { name: "Loading skills…" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status", { name: "Loading skills" })).toHaveAttribute("aria-busy", "true");
     fireEvent.change(screen.getByRole("textbox", { name: "Search installed skills" }), {
       target: { value: "cron" },
     });
@@ -69,15 +78,15 @@ describe("useSkills", () => {
     expect(screen.queryByText("No skills are available.")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(screen.getByRole("status", { name: "Loading skills…" })).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading skills" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await act(async () => { resolveRetry({ skills: [] }); });
     expect(screen.getByText("No skills are available.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "All 0" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "All 0" })).toBeChecked();
 
     act(() => { requestSkillsRefresh(); });
     expect(screen.getByText("No skills are available.")).toBeInTheDocument();
-    expect(screen.queryByRole("status", { name: "Loading skills…" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading skills" })).not.toBeInTheDocument();
     await act(async () => {
       resolveRefresh({ skills: [{
         name: "weather", description: "Get the weather.", source: "builtin", available: true,
@@ -87,6 +96,10 @@ describe("useSkills", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Search installed skills" }), {
       target: { value: "" },
     });
+    expect(screen.getByRole("button", { name: "Open details for weather" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Disabled 0" }));
+    expect(screen.getByText("No matching skills.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Enabled 1" }));
     expect(screen.getByRole("button", { name: "Open details for weather" })).toBeInTheDocument();
     expect(fetchSkills).toHaveBeenCalledTimes(3);
   });
@@ -128,7 +141,7 @@ describe("useSkills", () => {
     fireEvent.change(input, { target: { value: "$", selectionStart: 1 } });
     await act(async () => {});
     expect(fetchSkills).toHaveBeenCalledTimes(3);
-    expect(screen.queryByRole("listbox", { name: "Slash commands" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
   it("coalesces opens during an older fetch into one trailing refresh", async () => {
@@ -289,7 +302,7 @@ describe("SkillsMarketplace", () => {
         originSkill("new/source", "available"),
       ],
     });
-    render(<ClientProvider client={client} token="tok"><SkillsMarketplace
+    render(<ClientProvider client={client} token="tok"><MarketplaceTestView
       installedSkills={[{ name: "agent-browser", source: "workspace", description: "Local", available: true }]}
       installing="" onInstallingChange={vi.fn()}
     /></ClientProvider>);
@@ -359,7 +372,7 @@ describe("SkillsMarketplace", () => {
       .mockImplementationOnce(() => new Promise((resolve) => { resolveNextSearch = resolve; }));
     render(marketplace("tok"));
 
-    expect(screen.getByRole("status", { name: "Loading skills…" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status", { name: "Loading skills" })).toHaveAttribute("aria-busy", "true");
     await act(async () => {
       resolveTrending({ period: "mixed", provider: "all", install_supported: true, skills: [skill] });
     });
@@ -368,11 +381,11 @@ describe("SkillsMarketplace", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Search skills" }), {
       target: { value: "React" },
     });
-    expect(screen.getByRole("status", { name: "Loading skills…" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status", { name: "Loading skills" })).toHaveAttribute("aria-busy", "true");
     expect(searchMarketplaceSkills).not.toHaveBeenCalled();
     await act(async () => { await vi.advanceTimersByTimeAsync(300); });
     expect(searchMarketplaceSkills).toHaveBeenCalledWith("tok", "React");
-    expect(screen.getByRole("status", { name: "Loading skills…" })).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading skills" })).toBeInTheDocument();
     await act(async () => {
       resolveSearch({ query: "React", provider: "all", install_supported: true, skills: [skill] });
     });
@@ -382,7 +395,7 @@ describe("SkillsMarketplace", () => {
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(300); });
     expect(screen.getByRole("button", { name: "Install React Testing" })).toBeInTheDocument();
-    expect(screen.queryByRole("status", { name: "Loading skills…" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading skills" })).not.toBeInTheDocument();
     await act(async () => {
       resolveNextSearch({ query: "Vue", provider: "all", install_supported: true, skills: [] });
     });

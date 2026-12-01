@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -7,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
+from nanobot.agent.context import ContextBuilder
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.subagent_status import SubagentStatus
 from nanobot.agent.tools.context import current_request_context
@@ -14,18 +17,18 @@ from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.command import CommandContext
+from nanobot.command.results import message_text
 from nanobot.config.schema import AgentDefaults, Config
 from nanobot.events import NO_EVENTS, ContextCompactionEvent
 from nanobot.providers.base import LLMResponse
 from nanobot.runtime_context import public_history_message
 from nanobot.sdk.clients import RuntimeClient
-from nanobot.session.keys import HEARTBEAT_SESSION_KEY, UNIFIED_SESSION_KEY
+from nanobot.session.keys import HEARTBEAT_SESSION_KEY
 
 
 def _make_loop(
     tmp_path: Path,
     session_ttl_minutes: int = 15,
-    unified_session: bool = False,
 ) -> AgentLoop:
     """Create a minimal AgentLoop for testing."""
     bus = MessageBus()
@@ -34,14 +37,13 @@ def _make_loop(
     provider.estimate_prompt_tokens.return_value = (10_000, "test")
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="ok", tool_calls=[]))
     provider.generation.max_tokens = 4096
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=bus,
         provider=provider,
         workspace=tmp_path,
         model="test-model",
         context_window_tokens=128_000,
         session_ttl_minutes=session_ttl_minutes,
-        unified_session=unified_session,
     )
     loop.tools.get_definitions = MagicMock(return_value=[])
     return loop
@@ -94,7 +96,6 @@ def _make_fake_compact(
         key: str,
         *,
         runtime,
-        max_suffix: int = 8,
         trigger: str = "policy",
         events=NO_EVENTS,
         reason=None,
@@ -230,33 +231,6 @@ async def test_idle_compaction_skips_subagent_sessions(tmp_path, monkeypatch, re
         await loop.aclose()
 
 
-async def test_expired_unified_turn_keeps_latest_delivery_route(tmp_path, monkeypatch):
-    monkeypatch.setattr("nanobot.config.home._home_path", tmp_path / "home")
-    monkeypatch.setattr("nanobot.config.loader._current_config_path", tmp_path / "config.json")
-    loop = _make_loop(tmp_path / "workspace", unified_session=True)
-    session = loop.sessions.get_or_create(UNIFIED_SESSION_KEY)
-    session.metadata["last_channel"] = "telegram:old"
-    session.metadata["_compaction_route"] = {
-        "channel": "telegram", "chat_id": "old", "metadata": {},
-    }
-    session.updated_at = datetime.now() - timedelta(minutes=20)
-    loop.sessions.save(session)
-    try:
-        response = await loop.process_direct(
-            "hello", session_key=UNIFIED_SESSION_KEY, channel="discord", chat_id="new",
-        )
-
-        assert response is not None and response.content == "ok"
-        saved = await loop.sessions.state.get(UNIFIED_SESSION_KEY)
-        assert saved.generation == session.generation
-        assert saved.metadata["last_channel"] == "discord:new"
-        assert saved.metadata["_compaction_route"] == {
-            "channel": "discord", "chat_id": "new", "metadata": {},
-        }
-    finally:
-        await loop.aclose()
-
-
 @pytest.mark.parametrize("compaction", ["idle", "compact_session", "compact_idle_session"])
 async def test_turn_resuming_during_archive_commits_reply(tmp_path, monkeypatch, compaction):
     monkeypatch.setattr("nanobot.config.home._home_path", tmp_path / "home")
@@ -333,10 +307,6 @@ class TestSessionTTLConfig:
         defaults = AgentDefaults(session_ttl_minutes=0)
         assert defaults.session_ttl_minutes == 0
 
-    def test_custom_ttl(self):
-        defaults = AgentDefaults(session_ttl_minutes=30)
-        assert defaults.session_ttl_minutes == 30
-
     def test_user_friendly_alias_is_supported(self):
         defaults = AgentDefaults.model_validate({"idleCompactAfterMinutes": 30})
         assert defaults.session_ttl_minutes == 30
@@ -378,6 +348,7 @@ class TestIdleScanThrottling:
         provider.get_default_model.return_value = "test-model"
         loop = AgentLoop.from_config(
             config,
+            context_builder=ContextBuilder(config.workspace_path),
             tool_registry=ToolRegistry(),
             provider=provider,
         )
@@ -402,24 +373,51 @@ class TestIdleScanThrottling:
         assert loop.auto_compact.check_expired.call_count == 2
 
 
-class TestAgentLoopTTLParam:
+async def test_idle_scan_leaves_foreground_session_operations_runnable(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    state = loop.sessions.state
+    store = loop.sessions._store
+    session = await state.get("websocket:active")
+    entered, release = threading.Event(), threading.Event()
+    list_activity = store.list_session_activity
 
-    def test_loop_stores_ttl(self, tmp_path):
-        loop = _make_loop(tmp_path, session_ttl_minutes=25)
-        assert loop.auto_compact._ttl == 25
+    def paused_scan():
+        with store.transaction(write=False):
+            rows = list_activity()
+            entered.set()
+            assert release.wait(10)
+            return rows
 
-    def test_explicit_zero_ttl_disables_loop_compaction(self, tmp_path):
-        loop = _make_loop(tmp_path, session_ttl_minutes=0)
-        assert loop.auto_compact._ttl == 0
+    monkeypatch.setattr(store, "list_session_activity", paused_scan)
+
+    async def foreground():
+        version = await state.project_history(session.key, lambda history: history.session_version)
+        assert version == (session.generation, session.revision)
+        await state.get("cli:other")
+        assert {row["key"] for row in await state.list_sessions()} == {session.key, "cli:other"}
+
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(loop.auto_compact.check_expired(loop.schedule_background, loop.runtime_for_session))
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                work = tasks.create_task(foreground())
+                done, _ = await asyncio.wait([work], timeout=3)
+                assert work in done, "foreground operations waited for the background scan"
+            finally:
+                release.set()
+    finally:
+        await loop.aclose()
+
 
 class TestAutoCompact:
 
     @pytest.mark.asyncio
     async def test_check_expired_only_archives_expired_sessions(self, tmp_path):
-        loop = _make_loop(tmp_path, session_ttl_minutes=15)
+        loop = _make_loop(tmp_path, session_ttl_minutes=10)
         s1 = loop.sessions.get_or_create("cli:expired")
         s1.add_message("user", "old")
-        s1.updated_at = datetime.now() - timedelta(minutes=20)
+        s1.updated_at = datetime.now() - timedelta(minutes=12)
         loop.sessions.save(s1)
         s2 = loop.sessions.get_or_create("cli:active")
         s2.add_message("user", "recent")
@@ -430,6 +428,8 @@ class TestAutoCompact:
         await _drain_background_tasks(loop)
 
         active_after = loop.sessions.get_or_create("cli:active")
+        assert loop.sessions.get_or_create("cli:expired").last_archived == 1
+        assert active_after.last_archived == 0
         assert len(active_after.messages) == 1
         assert active_after.messages[0]["content"] == "recent"
         await loop.aclose()
@@ -610,7 +610,7 @@ class TestAutoCompactIdleDetection:
         ctx = CommandContext(msg=msg, session=session, key="cli:test", raw=raw, loop=loop)
         result = await loop.commands.dispatch_priority(ctx)
         assert result is not None
-        assert "stopped" in result.content.lower() or "no active task" in result.content.lower()
+        assert message_text(result) == "Stopped."
 
         session_after = loop.sessions.get_or_create("cli:test")
         assert any(m["content"] == "old message" for m in session_after.messages)
@@ -632,7 +632,7 @@ class TestAutoCompactIdleDetection:
         response = await loop._process_message(msg)
 
         assert response is not None
-        assert "new session started" in response.content.lower()
+        assert response.event.parts[0]["key"] == "new.done"
 
         session_after = loop.sessions.get_or_create("cli:test")
         assert len(session_after.messages) == 0
@@ -897,12 +897,14 @@ class TestProactiveAutoCompact:
         healthy.add_message("user", "keep me")
         loop.sessions.save(healthy)
 
-        original_list = loop.sessions.list_sessions
-        def delete_after_listing():
-            rows = original_list()
-            loop.sessions.delete_session(removed.key)
+        original_list = loop.sessions.state.list_session_activity
+
+        async def delete_after_listing():
+            rows = await original_list()
+            await loop.sessions.state.delete(removed.key)
             return rows
-        monkeypatch.setattr(loop.sessions.state, "list_sessions", AsyncMock(side_effect=delete_after_listing))
+
+        monkeypatch.setattr(loop.sessions.state, "list_session_activity", delete_after_listing)
 
         async def idle_once():
             loop._running = False
@@ -911,6 +913,7 @@ class TestProactiveAutoCompact:
         monkeypatch.setattr(loop.bus, "consume_inbound", idle_once)
 
         await loop.run()
+        await _drain_background_tasks(loop)
 
         assert [row["key"] for row in loop.sessions.list_sessions()] == ["cli:healthy"]
 
@@ -925,6 +928,7 @@ class TestProactiveAutoCompact:
         await self._run_check_expired(loop)
 
         session_after = loop.sessions.get_or_create("cli:test")
+        assert session_after.last_archived == 0
         assert len(session_after.messages) == 1
         await loop.aclose()
 
@@ -973,19 +977,6 @@ class TestProactiveAutoCompact:
         await loop.aclose()
 
     @pytest.mark.asyncio
-    async def test_no_proactive_archive_when_active(self, tmp_path):
-        loop = _make_loop(tmp_path, session_ttl_minutes=15)
-        session = loop.sessions.get_or_create("cli:test")
-        session.add_message("user", "recent message")
-        loop.sessions.save(session)
-
-        await self._run_check_expired(loop)
-
-        session_after = loop.sessions.get_or_create("cli:test")
-        assert len(session_after.messages) == 1
-        await loop.aclose()
-
-    @pytest.mark.asyncio
     async def test_no_duplicate_archive(self, tmp_path):
         loop = _make_loop(tmp_path, session_ttl_minutes=15)
         session = loop.sessions.get_or_create("cli:test")
@@ -997,7 +988,7 @@ class TestProactiveAutoCompact:
         started = asyncio.Event()
         block_forever = asyncio.Event()
 
-        async def _slow_compact(key, *, runtime, max_suffix=8, **_kwargs):
+        async def _slow_compact(key, *, runtime, **_kwargs):
             nonlocal archive_count
             archive_count += 1
             started.set()
@@ -1025,7 +1016,7 @@ class TestProactiveAutoCompact:
         session.updated_at = datetime.now() - timedelta(minutes=20)
         loop.sessions.save(session)
 
-        async def _failing_compact(key, *, runtime, max_suffix=8, **_kwargs):
+        async def _failing_compact(key, *, runtime, **_kwargs):
             raise RuntimeError("LLM down")
 
         loop.consolidator.compact_idle_session = _failing_compact
@@ -1050,25 +1041,6 @@ class TestProactiveAutoCompact:
         await loop.aclose()
 
     @pytest.mark.asyncio
-    async def test_skip_expired_session_with_active_agent_task(self, tmp_path):
-        loop = _make_loop(tmp_path, session_ttl_minutes=15)
-        session = loop.sessions.get_or_create("cli:test")
-        _add_turns(session, 6, prefix="old")
-        session.updated_at = datetime.now() - timedelta(minutes=20)
-        loop.sessions.save(session)
-
-        _fake_compact = _make_fake_compact(loop)
-        loop.consolidator.compact_idle_session = _fake_compact
-
-        await self._run_check_expired(loop, active_session_keys={"cli:test"})
-        assert _fake_compact.state["count"] == 0
-
-        session_after = loop.sessions.get_or_create("cli:test")
-        assert len(session_after.messages) == 12
-
-        await loop.aclose()
-
-    @pytest.mark.asyncio
     async def test_archive_after_active_task_completes(self, tmp_path):
         loop = _make_loop(tmp_path, session_ttl_minutes=15)
         session = loop.sessions.get_or_create("cli:test")
@@ -1081,6 +1053,7 @@ class TestProactiveAutoCompact:
 
         await self._run_check_expired(loop, active_session_keys={"cli:test"})
         assert _fake_compact.state["count"] == 0
+        assert len(loop.sessions.get_or_create("cli:test").messages) == 12
 
         await self._run_check_expired(loop)
         assert _fake_compact.state["count"] == 1
@@ -1361,7 +1334,7 @@ async def test_idle_compaction_rechecks_settled_activity(tmp_path, monkeypatch, 
     _add_turns(session, 2)
     session.updated_at = now[0] - timedelta(minutes=20)
     loop.sessions.save(session)
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     archived = []
     other_responses = []
 
@@ -1381,30 +1354,30 @@ async def test_idle_compaction_rechecks_settled_activity(tmp_path, monkeypatch, 
         try:
             await asyncio.wait_for(entered.wait(), 5)
             now[0] += timedelta(minutes=20)
-            if ordering == "scan_during_turn":
-                loop._next_idle_compact_check_at = 0
-                await loop._check_expired_sessions_if_due()
-            other_responses.append(await asyncio.wait_for(
-                loop.process_direct("other input", session_key="cli:other"), 5,
-            ))
-            assert archived == []
+            async with asyncio.timeout(5):
+                if ordering == "scan_during_turn":
+                    loop._next_idle_compact_check_at = 0
+                    await loop._check_expired_sessions_if_due()
+                other_responses.append(await loop.process_direct("other input", session_key="cli:other"))
+                assert archived == []
         finally:
             release.set()
+        await asyncio.wait_for(settled.wait(), 5)
 
     loop.provider.chat_stream_with_retry.side_effect = respond
     loop.consolidator.archive_session = archive
-    finishing = None
     try:
         if ordering == "archive_queued_before_turn":
             loop._next_idle_compact_check_at = 0
             await loop._check_expired_sessions_if_due()
             assert key in loop.auto_compact._archiving
-        finishing = asyncio.create_task(finish_turn())
-        # Await inline: the direct call takes the free lock before the already
-        # scheduled archive task runs. No scheduler or lock is replaced.
-        async with asyncio.timeout(5):
+        # Each phase owns its watchdog; the held turn intentionally waits for
+        # another session. A phase failure cancels the inline turn through the group.
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(finish_turn())
+            # Await inline so admission still precedes the queued archive task.
             response = await loop.process_direct("new input", session_key=key)
-        await asyncio.wait_for(finishing, 5)
+            settled.set()
         await asyncio.wait_for(_drain_background_tasks(loop), 5)
         assert len(archived) == 0
         saved = await loop.sessions.state.get(key)
@@ -1426,6 +1399,4 @@ async def test_idle_compaction_rechecks_settled_activity(tmp_path, monkeypatch, 
         assert key not in loop.auto_compact._archiving
     finally:
         release.set()
-        if finishing is not None:
-            await asyncio.wait_for(asyncio.gather(finishing, return_exceptions=True), 5)
         await asyncio.wait_for(loop.aclose(), 10)

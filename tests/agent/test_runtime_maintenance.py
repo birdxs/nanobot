@@ -11,8 +11,10 @@ import pytest
 from nanobot.agent.runner import AgentRunResult
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.runtime_events import RuntimeModelChanged
+from nanobot.command.results import message_text
 from nanobot.cron.service import CronService
 from nanobot.cron.types import CronSchedule
+from nanobot.execution import processes
 from nanobot.providers.base import LLMResponse
 from nanobot.runtime_admission import RuntimeBusyError, RuntimeMaintenanceError
 from nanobot.session.sqlite_store import SessionConflictError
@@ -60,10 +62,9 @@ async def test_idle_maintenance_refuses_new_work_and_abort_restores_it(agent):
                 await agent.process_direct("not accepted")
             with pytest.raises(RuntimeMaintenanceError):
                 await agent.discard_session("cli:direct")
-            with pytest.raises(RuntimeMaintenanceError):
-                await agent.submit_cron_turn(message(kind="cron"))
-            with pytest.raises(RuntimeMaintenanceError):
-                await agent.submit_local_trigger_turn(message(kind="trigger"))
+            for kind in ("cron", "trigger"):
+                with pytest.raises(RuntimeMaintenanceError):
+                    await agent.submit_automation_turn(message(kind=kind))
             with pytest.raises(RuntimeMaintenanceError):
                 await agent.subagents.spawn("not accepted")
             with pytest.raises(RuntimeMaintenanceError):
@@ -302,12 +303,12 @@ async def test_disabled_idle_scan_does_not_block_maintenance_on_storage(agent, m
     agent.auto_compact._ttl = 0
     reading, release = asyncio.Event(), asyncio.Event()
 
-    async def list_sessions():
+    async def list_session_activity():
         reading.set()
         await release.wait()
         return []
 
-    monkeypatch.setattr(agent.sessions.state, "list_sessions", list_sessions)
+    monkeypatch.setattr(agent.sessions.state, "list_session_activity", list_session_activity)
     scan = asyncio.create_task(agent._check_expired_sessions_if_due())
     try:
         await asyncio.sleep(0)
@@ -360,19 +361,19 @@ async def test_idle_tick_without_due_work_keeps_maintenance_available(agent, mon
 async def test_idle_storage_scan_does_not_delay_stop(agent, monkeypatch):
     agent.auto_compact._ttl = 15
     model_started, scan_started, release_scan = (asyncio.Event() for _ in range(3))
-    original_list = agent.sessions.state.list_sessions
+    original_list = agent.sessions.state.list_session_activity
 
     async def chat(**kwargs):
         model_started.set()
         await asyncio.Future()
 
-    async def list_sessions():
+    async def list_session_activity():
         scan_started.set()
         await release_scan.wait()
         return await original_list()
 
     agent.provider.chat_stream_with_retry = chat
-    monkeypatch.setattr(agent.sessions.state, "list_sessions", list_sessions)
+    monkeypatch.setattr(agent.sessions.state, "list_session_activity", list_session_activity)
     consumer = asyncio.create_task(agent.run())
     try:
         await agent.bus.publish_inbound(message())
@@ -383,7 +384,7 @@ async def test_idle_storage_scan_does_not_delay_stop(agent, monkeypatch):
         async with asyncio.timeout(3):
             while True:
                 reply = await agent.bus.consume_outbound()
-                if reply.content == "Stopped 1 task(s).":
+                if message_text(reply) == "Stopped.":
                     break
         assert not consumer.done()
         assert not release_scan.is_set()
@@ -465,7 +466,7 @@ async def test_cancelled_exec_startup_stays_busy_until_cleanup_finishes(agent, t
             cancelling.set()
             await release.wait()
 
-    monkeypatch.setattr(manager, "_spawn", spawn)
+    monkeypatch.setattr(processes, "spawn_process_tree", spawn)
     task = asyncio.create_task(manager.start(
         command=[sys.executable, "-c", "pass"], cwd=str(tmp_path), env=dict(os.environ),
         timeout=10, shell_program=None, login=False, yield_time_ms=0,
@@ -609,16 +610,15 @@ async def test_subagent_execution_and_cleanup_are_both_busy(agent, monkeypatch):
     manager.runner.run = AsyncMock(return_value=AgentRunResult(messages=[], final_content="finished"))
     runtime = LLMRuntime.capture(agent.provider, "test-model", context_window_tokens=4096)
     await manager.spawn("child", runtime=runtime)
-    record = next(iter(manager._tasks.values()))
     cleaning, release = asyncio.Event(), asyncio.Event()
-    original = record.exec_manager.close_all
+    original = agent._exec_session_manager.terminate_by_owner
 
-    async def cleanup():
+    async def cleanup(owner):
         cleaning.set()
         await release.wait()
-        return await original()
+        return await original(owner)
 
-    monkeypatch.setattr(record.exec_manager, "close_all", cleanup)
+    monkeypatch.setattr(agent._exec_session_manager, "terminate_by_owner", cleanup)
     try:
         with pytest.raises(RuntimeBusyError):
             with agent.maintenance():

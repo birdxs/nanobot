@@ -1,4 +1,4 @@
-import { AlertTriangle, X } from "lucide-react";
+import { AlertTriangle, X } from "@/icons";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
@@ -20,7 +20,6 @@ interface StreamErrorNoticeProps {
  */
 export function StreamErrorNotice({ error, onDismiss, onOpenSettings }: StreamErrorNoticeProps) {
   const { t } = useTranslation();
-
   const { title, body } = resolveCopy(error, t);
 
   return (
@@ -77,7 +76,8 @@ function resolveCopy(
     case "turn_rejected":
       return {
         title: t("errors.turnRejected.title"),
-        body: t("errors.turnRejected.body"),
+        body: error.detail === "temporary_chat_command_rejected"
+          ? t("errors.turnRejected.temporaryCommand") : t("errors.turnRejected.body"),
       };
     case "model_request_failed":
       return resolveModelRequestFailureCopy(error, t);

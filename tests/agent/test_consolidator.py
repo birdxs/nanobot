@@ -21,7 +21,6 @@ from nanobot.runtime_context import (
     RuntimeContextBlock,
     append_runtime_context,
 )
-from nanobot.session.keys import UNIFIED_SESSION_KEY, remember_last_channel
 from nanobot.session.manager import Session
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
@@ -277,19 +276,18 @@ class TestTurnTranscriptSummary:
 
 
 class TestConsolidatorSummarize:
-    def test_format_messages_keeps_media_only_user_turn(self):
-        path = "/home/user/.nanobot/media/websocket/clip.mp4"
-
-        formatted = MemoryStore._format_messages([
-            {
-                "role": "user",
-                "content": "",
-                "media": [path],
-                "timestamp": "2026-07-27",
-            }
+    def test_raw_archive_keeps_captions_and_path_free_image_markers(self, store):
+        checkpoint = store.raw_archive([
+            {"role": "user", "content": "look", "media": ["/m/pic.png"]},
+            {"role": "user", "content": [{"type": "image_attachment", "id": "a" * 64}]},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+                {"type": "text", "text": "a caption"},
+            ]},
         ])
 
-        assert formatted == f"[2026-07-27] USER: [image: {path}]"
+        assert checkpoint == "[RAW] 3 messages\n[?] USER: look\n[?] USER: [image]\n[?] USER: [image]\na caption"
+        assert store.read_unprocessed_history(since_cursor=0)[0]["content"] == checkpoint
 
     async def test_archive_uses_captured_generation(
         self, consolidator, mock_provider, runtime
@@ -320,21 +318,6 @@ class TestConsolidatorSummarize:
         assert call["max_tokens"] == 321
         assert call["reasoning_effort"] == "medium"
 
-    async def test_summarize_appends_to_history(
-        self, consolidator, mock_provider, store, runtime
-    ):
-        mock_provider.chat_stream_with_retry.return_value = MagicMock(
-            content="User fixed a bug in the auth module."
-        )
-        messages = [
-            {"role": "user", "content": "fix the auth bug"},
-            {"role": "assistant", "content": "Done, fixed the race condition."},
-        ]
-        result = await _archive(consolidator, messages, runtime)
-        assert result == "User fixed a bug in the auth module."
-        entries = store.read_unprocessed_history(since_cursor=0)
-        assert len(entries) == 1
-
     async def test_summarize_appends_session_key_to_history(
         self,
         consolidator,
@@ -363,33 +346,14 @@ class TestConsolidatorSummarize:
     ):
         mock_provider.chat_stream_with_retry.side_effect = Exception("API error")
         messages = [{"role": "user", "content": "hello"}]
-        result = await _archive(consolidator, messages, runtime)
+        result = await _archive(consolidator, messages, runtime, session_key="slack:chat-2")
         assert result is not None
         assert "[RAW]" in result
         assert "hello" in result
         entries = store.read_unprocessed_history(since_cursor=0)
         assert len(entries) == 1
-        assert "[RAW]" in entries[0]["content"]
-
-    async def test_raw_dump_fallback_appends_session_key(
-        self,
-        consolidator,
-        mock_provider,
-        store,
-        runtime,
-    ):
-        mock_provider.chat_stream_with_retry.side_effect = Exception("API error")
-        messages = [{"role": "user", "content": "hello"}]
-
-        await _archive(
-            consolidator,
-            messages,
-            runtime,
-            session_key="slack:chat-2",
-        )
-
-        entries = store.read_unprocessed_history(since_cursor=0)
         assert entries[0]["session_key"] == "slack:chat-2"
+        assert "[RAW]" in entries[0]["content"]
 
     async def test_raw_fallback_represents_previous_checkpoint_and_new_chunk(
         self,
@@ -591,6 +555,33 @@ class TestCompactIdleSession:
             get_tool_definitions=MagicMock(return_value=[]),
         )
 
+    async def test_archive_and_token_probe_use_image_markers_without_reading_attachments(
+        self, real_consolidator, runtime, mock_provider, monkeypatch,
+    ):
+        from nanobot.session.image_attachments import persist_user_image_blocks
+
+        session = Session(key="cli:archive-images")
+        session.add_message("user", persist_user_image_blocks([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+            {"type": "text", "text": "compare"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}},
+        ]))
+        monkeypatch.setattr(
+            "nanobot.session.image_attachments.read_atomic_bytes",
+            lambda *_: pytest.fail("text history opened an image"),
+        )
+        mock_provider.chat_stream_with_retry.return_value = LLMResponse(content="Compared two images.")
+
+        real_consolidator.estimate_session_prompt_tokens(session, runtime=runtime)
+        summary = await real_consolidator.archive_session(session, archive_end=1, runtime=runtime)
+
+        assert summary == "Compared two images."
+        assert mock_provider.chat_stream_with_retry.await_args.kwargs["messages"][1]["content"] == [
+            {"type": "text", "text": "[image]"},
+            {"type": "text", "text": "compare"},
+            {"type": "text", "text": "[image]"},
+        ]
+
     async def test_partial_raw_write_does_not_advance_checkpoint(
         self, real_consolidator, store, runtime, mock_provider, monkeypatch
     ):
@@ -648,7 +639,7 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         result = await real_consolidator.compact_idle_session(
-            "cli:test", runtime=runtime, max_suffix=8
+            "cli:test", runtime=runtime
         )
         assert result == "Summary of old conversation."
 
@@ -978,9 +969,8 @@ class TestCompactIdleSession:
         assert reloaded.metadata["_last_summary"]["text"] == result
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("max_suffix", [8, 0])
     async def test_concurrent_append_remains_unarchived(
-        self, real_consolidator, mock_provider, runtime, max_suffix
+        self, real_consolidator, mock_provider, runtime
     ):
         sessions = real_consolidator.sessions
         session = sessions.get_or_create("cli:concurrent")
@@ -999,7 +989,7 @@ class TestCompactIdleSession:
         mock_provider.chat_stream_with_retry.side_effect = append_during_archive
 
         await real_consolidator.compact_idle_session(
-            "cli:concurrent", runtime=runtime, max_suffix=max_suffix,
+            "cli:concurrent", runtime=runtime,
         )
 
         sessions.invalidate("cli:concurrent")
@@ -1033,7 +1023,7 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         await real_consolidator.compact_idle_session(
-            "cli:correction", runtime=runtime, max_suffix=8
+            "cli:correction", runtime=runtime
         )
 
         sent_messages = mock_provider.chat_stream_with_retry.call_args.kwargs["messages"]
@@ -1058,7 +1048,7 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         await real_consolidator.compact_idle_session(
-            "cli:rawdrop", runtime=runtime, max_suffix=8
+            "cli:rawdrop", runtime=runtime
         )
 
         raw = "\n".join(e["content"] for e in store.read_unprocessed_history(since_cursor=0))
@@ -1088,7 +1078,7 @@ class TestCompactIdleSession:
         real_consolidator.sessions.save(session)
 
         await real_consolidator.compact_idle_session(
-            "cli:test", runtime=runtime, max_suffix=4
+            "cli:test", runtime=runtime
         )
 
         entries = store.read_unprocessed_history(since_cursor=0)
@@ -1130,10 +1120,10 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         result = await real_consolidator.compact_idle_session(
-            "cli:nothing", runtime=runtime, max_suffix=4
+            "cli:nothing", runtime=runtime
         )
         second = await real_consolidator.compact_idle_session(
-            "cli:nothing", runtime=runtime, max_suffix=4
+            "cli:nothing", runtime=runtime
         )
         assert result == "(nothing)"
         assert second == ""
@@ -1160,7 +1150,7 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         result = await real_consolidator.compact_idle_session(
-            "cli:fail", runtime=runtime, max_suffix=4
+            "cli:fail", runtime=runtime
         )
         assert result is not None
         assert "[RAW]" in result
@@ -1190,7 +1180,7 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         result = await real_consolidator.compact_idle_session(
-            "cli:offset", runtime=runtime, max_suffix=4
+            "cli:offset", runtime=runtime
         )
         assert result == "Tail summary."
         reloaded = sessions.get_or_create("cli:offset")
@@ -1223,7 +1213,7 @@ class TestCompactIdleSession:
         sessions.save(session)
 
         result = await real_consolidator.compact_idle_session(
-            "cli:noncontiguous", runtime=runtime, max_suffix=6
+            "cli:noncontiguous", runtime=runtime
         )
         assert result == "Tail summary."
 
@@ -1481,7 +1471,7 @@ class TestCompactIdleSession:
         assert sent[-1]["content"] == _ARCHIVE_PROMPT
 
     @pytest.mark.asyncio
-    async def test_reuses_real_prefix_for_unified_session_workspace(
+    async def test_reuses_real_prefix_for_webui_session_workspace(
         self,
         loop_factory,
         mock_provider,
@@ -1491,14 +1481,13 @@ class TestCompactIdleSession:
         project.mkdir()
         (tmp_path / "AGENTS.md").write_text("GLOBAL_WORKSPACE_MARKER", encoding="utf-8")
         (project / "AGENTS.md").write_text("PROJECT_WORKSPACE_MARKER", encoding="utf-8")
-        loop = loop_factory(provider=mock_provider, unified_session=True)
+        loop = loop_factory(provider=mock_provider)
         runtime = loop.llm_runtime()
         runtime.provider.chat_stream_with_retry.return_value = LLMResponse(
             content="Summary.",
             finish_reason="stop",
         )
-        session = loop.sessions.get_or_create(UNIFIED_SESSION_KEY)
-        remember_last_channel(session.metadata, "websocket", "scope")
+        session = loop.sessions.get_or_create("websocket:scope")
         session.metadata["workspace_scope"] = {
             "project_path": str(project),
             "access_mode": "restricted",
@@ -1511,6 +1500,7 @@ class TestCompactIdleSession:
             current_message="next project question",
             channel="websocket",
             workspace=project,
+            has_cron=False,
         )
 
         await loop.consolidator.compact_idle_session(
@@ -1553,7 +1543,7 @@ class TestCompactIdleSession:
 
         task = asyncio.ensure_future(
             real_consolidator.compact_idle_session(
-                "cli:lock", runtime=runtime, max_suffix=4
+                "cli:lock", runtime=runtime
             )
         )
         await started.wait()

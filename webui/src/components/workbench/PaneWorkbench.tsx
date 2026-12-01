@@ -5,9 +5,10 @@ import {
   PanelsTopLeft,
   Plus,
   Rows2,
-  type LucideIcon,
-} from "lucide-react";
+  type IconComponent,
+} from "@/icons";
 import {
+  type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -61,6 +62,7 @@ interface PaneWorkbenchProps {
   activePaneKey: string;
   layout: WorkbenchLayout;
   chrome?: boolean;
+  hideHeaderHost?: boolean;
   showLayoutControl: boolean;
   addPaneDisabled?: boolean;
   addPaneDisabledLabel?: string;
@@ -79,7 +81,7 @@ const EMPTY_SPLIT_RATIOS: number[] = [];
 const IGNORE_SPLIT_RATIO_CHANGE = () => {};
 
 const LAYOUT_CONTROLS: Array<{
-  icon: LucideIcon;
+  icon: IconComponent;
   layout: WorkbenchLayout;
   label: string;
 }> = [
@@ -164,7 +166,7 @@ function HeaderIconButton({
 }: {
   disabled?: boolean;
   disabledLabel?: string;
-  icon: LucideIcon;
+  icon: IconComponent;
   label: string;
   onClick: () => void;
 }) {
@@ -192,6 +194,7 @@ export function PaneWorkbench({
   activePaneKey,
   layout,
   chrome = true,
+  hideHeaderHost = false,
   showLayoutControl,
   addPaneDisabled = false,
   addPaneDisabledLabel,
@@ -265,7 +268,7 @@ export function PaneWorkbench({
     setPreviewPaneKeys(sourcePaneOrder);
   }, [sourcePaneOrder, sourcePaneOrderKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (resizeGestureRef.current) return;
     previewSplitRatiosRef.current = splitRatios;
     setPreviewSplitRatios(splitRatios);
@@ -299,18 +302,24 @@ export function PaneWorkbench({
     const previousElementRects = pendingElementRectsRef.current ?? lastElementRectsRef.current;
     pendingRectsRef.current = null;
     pendingElementRectsRef.current = null;
+    // A reused tab-root element is not a shared pane across session navigation.
+    const continuesLayout = [...paneRefs.current.keys()].some(key => previousRects.has(key));
+    if (!continuesLayout) {
+      for (const animation of animationsRef.current.values()) animation.cancel();
+      animationsRef.current.clear();
+    }
     const nextRects = measurePanes();
     const nextElementRects = measurePaneElements();
     const reduceMotion = typeof window.matchMedia === "function"
       && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    if (!reduceMotion) {
+    if (continuesLayout && !reduceMotion) {
       for (const [key, nextRect] of nextRects) {
         const element = paneRefs.current.get(key);
         if (!element) continue;
         const previousRect = previousRects.get(key) ?? previousElementRects.get(element);
         if (!previousRect) {
-          if (previousRects.size === 0 || typeof element.animate !== "function") continue;
+          if (typeof element.animate !== "function") continue;
           const animation = element.animate(
             [
               { opacity: 0, transform: "translateY(5px) scale(0.995)" },
@@ -682,7 +691,7 @@ export function PaneWorkbench({
           && "[--thread-header-position:relative]",
       )}
     >
-        {chrome ? (
+        {chrome && !hideHeaderHost ? (
           <header className="pointer-events-none inset-x-0 top-0 z-30 shrink-0 [position:var(--thread-header-position,absolute)]">
             <div
               ref={setHeaderPortalTarget}
@@ -723,12 +732,15 @@ export function PaneWorkbench({
                     "workbench-pane relative flex min-h-0 min-w-0 overflow-hidden bg-background",
                     chrome && displayedPanes.length > 1 && "shadow-[0_0_0_1px_hsl(var(--border)/0.55)]",
                   )}
-                  style={layoutGeometry.paneStyles[index]}
+                  style={{
+                    ...layoutGeometry.paneStyles[index],
+                    "--session-thread-name": `session-thread-${CSS.escape(pane.key)}`,
+                  } as CSSProperties}
                 >
                   {renderPane(pane, {
                     active,
                     multiplePanes: displayedPanes.length > 1,
-                    headerPortalTarget: chrome && displayedPanes.length > 1 ? headerPortalTarget : undefined,
+                    headerPortalTarget: chrome && !hideHeaderHost && displayedPanes.length > 1 ? headerPortalTarget : undefined,
                     composerPortalTarget: sharedComposer ? composerPortalTarget : undefined,
                     navigationFrame: displayedPanes.length === 1 ? navigationFrame : undefined,
                     headerActions,

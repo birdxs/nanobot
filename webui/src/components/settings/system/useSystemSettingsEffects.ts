@@ -7,7 +7,6 @@ import {
 } from "@/components/settings/system/AppsSettings";
 import type { SystemSettingsState } from "@/components/settings/system/useSystemSettingsState";
 import {
-  fetchApiService,
   fetchAutomations,
   fetchNanobotFeatures,
 } from "@/lib/api";
@@ -28,9 +27,7 @@ export function useSystemSettingsEffects({
   pageVisible,
 }: SystemSettingsEffectsOptions) {
   const {
-    setApiService,
-    setApiServiceError,
-    setApiServiceLoading,
+    automationRevision,
     setAutomations,
     setAutomationsError,
     setAutomationsLoading,
@@ -137,28 +134,6 @@ export function useSystemSettingsEffects({
   }, [activeSection, getToken, pageVisible]);
 
   useEffect(() => {
-    if (activeSection !== "runtime") return;
-    let cancelled = false;
-    setApiServiceLoading(true);
-    fetchApiService(getToken())
-      .then((payload) => {
-        if (!cancelled) {
-          setApiService(payload);
-          setApiServiceError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) setApiServiceError((err as Error).message);
-      })
-      .finally(() => {
-        if (!cancelled) setApiServiceLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSection, getToken]);
-
-  useEffect(() => {
     if (activeSection !== "apps" || !pageVisible) return;
     let cancelled = false;
     let retry: number | null = null;
@@ -196,7 +171,9 @@ export function useSystemSettingsEffects({
     async (showLoading = false) => {
       if (showLoading) setAutomationsLoading(true);
       try {
+        const revision = automationRevision.current;
         const payload = await fetchAutomations(getToken());
+        if (automationRevision.current !== revision) return;
         setAutomations(payload);
         setAutomationsError(null);
       } catch (err) {
@@ -205,7 +182,7 @@ export function useSystemSettingsEffects({
         if (showLoading) setAutomationsLoading(false);
       }
     },
-    [getToken],
+    [automationRevision, getToken],
   );
 
   useEffect(() => {
@@ -217,8 +194,9 @@ export function useSystemSettingsEffects({
       refreshing = true;
       if (showLoading) setAutomationsLoading(true);
       try {
+        const revision = automationRevision.current;
         const payload = await fetchAutomations(getToken());
-        if (cancelled) return;
+        if (cancelled || automationRevision.current !== revision) return;
         setAutomations(payload);
         setAutomationsError(null);
       } catch (err) {
@@ -237,7 +215,7 @@ export function useSystemSettingsEffects({
       window.clearInterval(interval);
       window.removeEventListener("focus", refreshOnFocus);
     };
-  }, [activeSection, getToken, pageVisible]);
+  }, [activeSection, automationRevision, getToken, pageVisible]);
 
   return { refreshAutomations };
 }
