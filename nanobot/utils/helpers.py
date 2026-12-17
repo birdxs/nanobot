@@ -21,10 +21,13 @@ from nanobot.utils.token_encoding import get_token_encoding as _get_token_encodi
 if TYPE_CHECKING:
     from tiktoken import Encoding
 
+    from nanobot.utils.token_encoding import PromptPrefix
+
 
 _TOOLS_TOKEN_CACHE_MAX_ENTRIES = 64
 _TOOLS_TOKEN_CACHE: dict[int, tuple[tuple[int, ...], dict[bool, int]]] = {}
 _TOOLS_TOKEN_CACHE_LOCK = Lock()
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _T = TypeVar("_T")
 
 
@@ -49,15 +52,8 @@ def sanitize_surrogates(text: Any) -> Any:
     Non-string inputs are returned unchanged so this helper is safe to call
     on arbitrary message payload leaves.
     """
-    if not isinstance(text, str):
-        return text
-    # Fast path: no surrogate code points → return the original object so
-    # callers can rely on identity to detect an actual mutation.
-    for ch in text:
-        cp = ord(ch)
-        if 0xD800 <= cp <= 0xDFFF:
-            break
-    else:
+    # Preserve clean strings by identity. ASCII needs no scan at all.
+    if not isinstance(text, str) or text.isascii() or not _SURROGATE.search(text):
         return text
     return text.encode("utf-16-le", errors="surrogatepass").decode(
         "utf-16-le", errors="replace"
@@ -72,8 +68,7 @@ def sanitize_surrogates_deep(value: Any) -> Any:
     without allocations.
     """
     if isinstance(value, str):
-        cleaned = sanitize_surrogates(value)
-        return cleaned
+        return sanitize_surrogates(value)
     if isinstance(value, list):
         result_list: list[Any] = []
         mutated = False
@@ -373,49 +368,6 @@ def truncate_text(text: str, max_chars: int) -> str:
     return text[:max_chars] + _TRUNCATED_SUFFIX
 
 
-def truncate_text_to_tokens(text: str, max_tokens: int) -> str:
-    """Truncate text to a token budget with a stable suffix.
-
-    Uses cl100k_base when ready, which may differ from the model's tokenizer.
-    Falls back to a UTF-8 byte budget while loading or if initialization failed.
-    """
-    if max_tokens <= 0:
-        return text
-    try:
-        enc = _get_token_encoding()
-        if enc is not None:
-            tokens = enc.encode_ordinary(text)
-            if len(tokens) <= max_tokens:
-                return text
-            suffix_tokens = enc.encode_ordinary(_TRUNCATED_SUFFIX)
-            body_budget = max_tokens - len(suffix_tokens)
-            if body_budget <= 0:
-                return enc.decode(tokens[:max_tokens])
-            for candidate_budget in range(body_budget, -1, -1):
-                result = enc.decode(tokens[:candidate_budget]) + _TRUNCATED_SUFFIX
-                if len(enc.encode_ordinary(result)) <= max_tokens:
-                    return result
-            return enc.decode(tokens[:max_tokens])
-    except Exception:
-        pass
-    if len(text.encode("utf-8")) <= max_tokens:
-        return text
-    suffix_bytes = len(_TRUNCATED_SUFFIX.encode("utf-8"))
-    if max_tokens <= suffix_bytes:
-        return _truncate_text_to_utf8_bytes(text, max_tokens)
-    body = _truncate_text_to_utf8_bytes(text, max_tokens - suffix_bytes)
-    return body + _TRUNCATED_SUFFIX
-
-
-def _truncate_text_to_utf8_bytes(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0:
-        return ""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    return encoded[:max_bytes].decode("utf-8", errors="ignore")
-
-
 def recent_message_start_index(
     messages: list[dict[str, Any]],
     max_messages: int,
@@ -428,11 +380,14 @@ def recent_message_start_index(
     start_idx = max(0, len(messages) - max_messages)
     if not extend_to_user or len(messages) <= max_messages:
         return start_idx
-    if any(messages[i].get("role") == "user" for i in range(start_idx, len(messages))):
+    def is_turn(i: int) -> bool:
+        return messages[i].get("role") == "user" and not messages[i].get("_command")
+
+    if any(is_turn(i) for i in range(start_idx, len(messages))):
         return start_idx
 
     recovered_user = next(
-        (i for i in range(start_idx - 1, -1, -1) if messages[i].get("role") == "user"),
+        (i for i in range(start_idx - 1, -1, -1) if is_turn(i)),
         None,
     )
     if recovered_user is None:
@@ -440,6 +395,15 @@ def recent_message_start_index(
     if recovered_user > 0 and messages[recovered_user - 1].get("_channel_delivery"):
         return recovered_user - 1
     return recovered_user
+
+
+def message_content_blocks(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return [] if value is None else [{"type": "text", "text": str(value)}]
+    return [
+        cast(dict[str, Any], item) if isinstance(item, dict) else {"type": "text", "text": str(item)}
+        for item in cast(list[Any], value)
+    ]
 
 
 def find_legal_message_start(messages: list[dict[str, Any]]) -> int:
@@ -476,26 +440,15 @@ def stringify_text_blocks(content: list[object]) -> str | None:
     return "\n".join(parts)
 
 
-def _render_tool_result_reference(
-    reference_path: str,
-    *,
-    original_size: int,
-    preview: str,
-    truncated_preview: bool,
-    max_chars: int | None = None,
-) -> str:
-    result = (
-        f"[tool output persisted]\n"
-        f"Full output saved to workspace path: {reference_path}\n"
-        f"Original size: {original_size} chars\n"
-        f"Preview:\n{preview}"
-    )
-    if truncated_preview:
-        result += "\n...\nPreview is also truncated."
-    result += "\nResult truncated. Read the saved file if you need the complete output."
-    if max_chars and len(result) > max_chars:
-        result = f"[truncated: {reference_path}]"
-    return result
+def _tool_result_preview(content: str, budget: int, marker: str) -> str:
+    """Fit both ends of oversized text and the omission marker in a positive budget."""
+    if budget < 3:
+        return content[:budget - 1] + "…"
+    if budget < len(marker) + 2:
+        marker = "…"
+    available = budget - len(marker)
+    tail_chars = min(1200, max(1, available // 4))
+    return content[:available - tail_chars] + marker + content[-tail_chars:]
 
 
 def _bucket_mtime(path: Path) -> float:
@@ -520,21 +473,9 @@ def _cleanup_tool_result_buckets(root: Path, current_bucket: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def maybe_persist_tool_result(
-    workspace: Path | None,
-    session_key: str | None,
-    tool_call_id: str,
-    content: str,
-    *,
-    max_chars: int,
-) -> str:
-    """Offload oversized text.
-
-    Complete references may exceed the per-block ``max_chars`` budget.
-    """
-    if workspace is None or max_chars <= 0 or len(content) <= max_chars:
-        return content
-
+def _persist_tool_result(
+    workspace: Path, session_key: str | None, tool_call_id: str, content: str,
+) -> Path:
     root = ensure_dir(workspace / _TOOL_RESULTS_DIR)
     bucket = ensure_dir(root / safe_filename(session_key or "default"))
     try:
@@ -544,109 +485,86 @@ def maybe_persist_tool_result(
     path = bucket / f"{safe_filename(tool_call_id)}.txt"
     if not path.exists():
         _write_text_atomic(path, content)
+    return path.resolve()
 
-    reference_path = str(path.resolve())
-    overhead = len(_render_tool_result_reference(
-        reference_path, original_size=len(content), preview="", truncated_preview=True,
-    ))
-    available = max(0, max_chars - overhead)
-    separator = "\n...\n"
-    tail_chars = min(1200, max(0, (available - len(separator)) // 4))
-    if tail_chars:
-        head_chars = available - tail_chars - len(separator)
-        preview = content[:head_chars] + separator + content[-tail_chars:]
-    else:
-        preview = content[:available]
-    return _render_tool_result_reference(
-        reference_path,
-        original_size=len(content),
-        preview=preview,
-        truncated_preview=True,
-        max_chars=max_chars,
+
+def maybe_persist_tool_result(
+    workspace: Path | None,
+    session_key: str | None,
+    tool_call_id: str,
+    content: str,
+    *,
+    max_chars: int,
+) -> str:
+    """Bound one text block, saving the full output when possible.
+
+    Only a complete file reference may exceed the per-block ``max_chars`` budget.
+    """
+    if max_chars <= 0 or len(content) <= max_chars:
+        return content
+    if workspace is None:
+        return _tool_result_preview(content, max_chars, "\n[truncated; not saved]\n")
+
+    try:
+        path = _persist_tool_result(workspace, session_key, tool_call_id, content)
+    except Exception:
+        logger.exception(
+            "Tool result persist failed for {} in {}; using inline preview",
+            tool_call_id, session_key or "default",
+        )
+        return _tool_result_preview(content, max_chars, "\n[truncated; save failed]\n")
+
+    header = (
+        f"[tool output persisted]\n"
+        f"Full output saved to workspace path: {path}\n"
+        f"Original size: {len(content)} chars\nPreview:\n"
     )
+    footer = (
+        "\n...\nPreview is also truncated."
+        "\nResult truncated. Read the saved file if you need the complete output."
+    )
+    budget = max_chars - len(header) - len(footer)
+    if budget < 3:
+        return f"[truncated: {path}]"
+    return header + _tool_result_preview(content, budget, "\n...\n") + footer
 
 
 def split_message(content: str, max_len: int = 2000) -> list[str]:
-    """
-    Split content into chunks within max_len, preferring line breaks.
-
-    Args:
-        content: The text content to split.
-        max_len: Maximum length per chunk (default 2000 for Discord compatibility).
-
-    Returns:
-        List of message chunks, each within max_len.
-    """
+    """Split at newlines, then words, then the channel limit; keep next-line indentation."""
     if not content:
         return []
-    # Non-positive max_len cannot advance the cut pointer; return unsplit.
-    if max_len <= 0:
+    size = len(content)
+    if size <= max_len or max_len <= 0:
         return [content]
-    if len(content) <= max_len:
-        return [content]
-    original_content = content
+
     chunks: list[str] = []
-    while content:
-        if len(content) <= max_len:
-            if content.strip():
-                chunks.append(content)
-            break
-        cut = content[:max_len]
-        # Consume only the newline itself so indentation starts the next chunk.
-        newline_pos = cut.rfind("\n")
-        if newline_pos >= 0:
-            # Exclude both bytes of a CRLF boundary from the emitted chunk.
-            line_end = newline_pos
-            if line_end > 0 and content[line_end - 1] == "\r":
-                line_end -= 1
-            chunk = content[:line_end]
-            if chunk.strip():
-                chunks.append(chunk)
-            content = content[newline_pos + 1 :]
-            continue
-
-        # Keep the existing word-boundary behavior, but avoid emitting a
-        # whitespace-only chunk when an indented line exceeds max_len.
-        space_pos = cut.rfind(" ")
-        if space_pos > 0 and cut[:space_pos].strip():
-            chunks.append(content[:space_pos])
-            content = content[space_pos:].lstrip(" \t")
-            # A space boundary may sit immediately before a line break. Drop
-            # that delimiter too, without stripping the next line's indent.
-            if content.startswith("\r\n"):
-                content = content[2:]
-            elif content.startswith("\n"):
-                content = content[1:]
-            continue
-
-        # Do not split between the two code points of a CRLF delimiter.
-        if cut.endswith("\r") and content[max_len : max_len + 1] == "\n":
-            chunk = cut[:-1]
-            if chunk.strip():
-                chunks.append(chunk)
-            content = content[max_len + 1 :]
-            continue
-
-        chunk = content[:max_len]
-        if chunk.strip():
+    start = 0
+    while start + max_len < size:
+        end = start + max_len
+        newline = content.rfind("\n", start, end)
+        if newline < 0:
+            space = content.rfind(" ", start, end)
+            if space > start and not content[start:space].isspace():
+                end = space
+            if not content.startswith("\r\n", end - 1):
+                chunk = content[start:end]
+                start = end
+                if not chunk.isspace():
+                    chunks.append(chunk)
+                    if gap := re.compile(r"[ \t]+(?:\r?\n)?|\r?\n").match(content, start):
+                        start = gap.end()
+                continue
+            newline = end  # A hard cut between CR and LF consumes the whole delimiter.
+        end = newline - 1 if newline > start and content[newline - 1] == "\r" else newline
+        chunk = content[start:end]
+        if chunk and not chunk.isspace():
             chunks.append(chunk)
-        content = content[max_len:]
-        if not chunk.strip():
-            # Keep any remaining indentation so the final non-blank chunk can
-            # retain as much of it as the channel limit permits.
-            continue
-        # A delimiter can sit immediately after the hard-break boundary. Keep
-        # ordinary space trimming, but consume only the newline so indentation
-        # on the following line is preserved.
-        content = content.lstrip(" \t")
-        if content.startswith("\r\n"):
-            content = content[2:]
-        elif content.startswith("\n"):
-            content = content[1:]
-    # Preserve the historical non-empty-input contract for callers that take
-    # the first chunk directly. This fallback is only reachable for content
-    # made entirely of whitespace.
-    return chunks or [original_content[:max_len]]
+        start = newline + 1
+
+    tail = content[start:]
+    if tail and not tail.isspace():
+        chunks.append(tail)
+    return chunks or [content[:max_len]]
 
 
 def build_assistant_message(
@@ -670,10 +588,12 @@ def build_assistant_message(
     return msg
 
 
-def _estimate_prompt_tokens_with_source(
+def estimate_prompt_tokens(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
-) -> tuple[int, str]:
+    *,
+    prefix: PromptPrefix | None = None,
+) -> int:
     parts: list[str] = []
     for msg in messages:
         content = msg.get("content")
@@ -702,33 +622,12 @@ def _estimate_prompt_tokens_with_source(
 
     message_payload = "\n".join(parts)
     per_message_overhead = len(messages) * 4
-    try:
-        enc = _get_token_encoding()
-        if enc is not None:
-            tool_tokens = (
-                _estimate_tools_tokens(enc, tools, leading_separator=bool(parts)) if tools else 0
-            )
-            message_tokens = len(enc.encode_ordinary(message_payload)) if message_payload else 0
-            return message_tokens + tool_tokens + per_message_overhead, "tiktoken"
-    except Exception:
-        pass
-    tool_payload = (
-        ("\n" if message_payload else "") + json.dumps(tools, ensure_ascii=False)
-        if tools
-        else ""
-    )
-    payload = message_payload + tool_payload
-    estimated = len(payload.encode("utf-8"))
-    return estimated + per_message_overhead, "heuristic"
-
-
-def estimate_prompt_tokens(
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None = None,
-) -> int:
-    """Estimate prompt tokens with tiktoken and a conservative byte fallback."""
-    estimated, _ = _estimate_prompt_tokens_with_source(messages, tools)
-    return estimated
+    enc = _get_token_encoding()
+    tool_tokens = _estimate_tools_tokens(enc, tools, leading_separator=bool(parts)) if tools else 0
+    message_tokens = 0
+    if message_payload:
+        message_tokens = prefix.count(enc, message_payload) if prefix else len(enc.encode_ordinary(message_payload))
+    return message_tokens + tool_tokens + per_message_overhead
 
 
 def estimate_message_tokens(message: dict[str, Any]) -> int:
@@ -763,13 +662,7 @@ def estimate_message_tokens(message: dict[str, Any]) -> int:
     payload = "\n".join(parts)
     if not payload:
         return 4
-    try:
-        enc = _get_token_encoding()
-        if enc is not None:
-            return max(4, len(enc.encode_ordinary(payload)) + 4)
-    except Exception:
-        pass
-    return max(4, len(payload.encode("utf-8")) + 4)
+    return len(_get_token_encoding().encode_ordinary(payload)) + 4
 
 
 def estimate_prompt_tokens_chain(
@@ -777,18 +670,17 @@ def estimate_prompt_tokens_chain(
     model: str | None,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
+    *,
+    prefix: PromptPrefix | None = None,
 ) -> tuple[int, str]:
-    """Estimate prompt tokens via provider, tiktoken, then a byte heuristic."""
+    """Prefer the provider's counter; otherwise count locally with tiktoken."""
     provider_counter = getattr(provider, "estimate_prompt_tokens", None)
     if callable(provider_counter):
         with suppress(Exception):
             tokens, source = cast(tuple[object, object], provider_counter(messages, tools, model))
             if isinstance(tokens, (int, float)) and tokens > 0:
                 return int(tokens), str(source or "provider_counter")
-    estimated, source = _estimate_prompt_tokens_with_source(messages, tools)
-    if estimated > 0:
-        return int(estimated), source
-    return 0, "none"
+    return estimate_prompt_tokens(messages, tools, prefix=prefix), "tiktoken"
 
 
 def sync_workspace_templates(workspace: Path, silent: bool = False) -> list[str]:

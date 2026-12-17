@@ -4,6 +4,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
 import type { AutomationAction } from "@/components/settings/system/AutomationsSettings";
+import { useAutomationDeletion } from "@/components/AutomationDeletion";
 import { SurfaceErrorBoundary } from "@/components/SurfaceErrorBoundary";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,8 @@ import {
   floatingPanelRowClassName,
   floatingPanelTitleClassName,
 } from "@/components/ui/floating-surface";
+import { HoverHint } from "@/components/ui/hover-hint";
+import { BlurMorph, RollingNumber } from "@/components/ui/motion-primitives";
 import { formControlFocusClassName } from "@/components/ui/form-control";
 import {
   Popover,
@@ -24,6 +27,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { useOverlayEscapeFocus } from "@/hooks/useOverlayEscapeFocus";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { currentLocale } from "@/i18n";
 import { fmtDateTime } from "@/lib/format-time";
 import type {
@@ -40,10 +44,6 @@ const AutomationEditDialog = lazy(async () => {
   const module = await import("@/components/settings/system/AutomationsSettings");
   return { default: module.AutomationEditDialog };
 });
-const AutomationDeleteDialog = lazy(async () => {
-  const module = await import("@/components/settings/system/AutomationsSettings");
-  return { default: module.AutomationDeleteDialog };
-});
 
 const RELATIVE_THRESHOLDS: [number, Intl.RelativeTimeFormatUnit][] = [
   [60, "second"],
@@ -55,7 +55,7 @@ const RELATIVE_THRESHOLDS: [number, Intl.RelativeTimeFormatUnit][] = [
   [Number.POSITIVE_INFINITY, "year"],
 ];
 
-export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onAction, onEdit,
+export function SessionInfoPopoverView({ jobs: allJobs, loading, loadFailed, now, onAction, onEdit,
   onSurfacesOpenChange, calendarHref, onOpenCalendar }: {
   jobs: SessionAutomationJob[];
   loading: boolean;
@@ -68,6 +68,7 @@ export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onActio
   onOpenCalendar?: () => void;
 }) {
   const { t } = useTranslation("common");
+  const mobile = useMediaQuery("(max-width: 767px)");
   const [open, setOpen] = useState(false);
   const escapeFocus = useOverlayEscapeFocus();
   const [inspectedJob, setInspectedJob] = useState<SessionAutomationJob | null>(null);
@@ -77,11 +78,21 @@ export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onActio
   const [actionKey, setActionKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingEdit, setPendingEdit] = useState<SessionAutomationJob | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<SessionAutomationJob | null>(null);
+  const deletion = useAutomationDeletion();
+  const jobs = allJobs.filter(job => !deletion.pending.has(job.id));
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const afterDetailClose = useRef<(() => void) | null>(null);
-  const surfacesOpen = open || detailOpen || Boolean(pendingEdit) || Boolean(pendingDelete);
+  const surfacesOpen = open || detailOpen || Boolean(pendingEdit);
   useEffect(() => { onSurfacesOpenChange?.(surfacesOpen); }, [onSurfacesOpenChange, surfacesOpen]);
+  useEffect(() => {
+    const openInfo = () => {
+      const node = triggerRef.current;
+      if (!node || node.closest("[hidden]")) return;
+      setOpen(true);
+    };
+    window.addEventListener("nanobot:open-session-info", openInfo);
+    return () => window.removeEventListener("nanobot:open-session-info", openInfo);
+  }, []);
   const selectedJob = inspectedJob;
 
   const inspectJob = (job: SessionAutomationJob) => {
@@ -115,12 +126,7 @@ export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onActio
     setActionError(null);
     try {
       const nextJobs = await onAction(action, job);
-      if (action === "delete") {
-        setPendingDelete(null);
-        setInspectedJob(null);
-      } else {
-        updateInspectedJob(nextJobs, job.id);
-      }
+      updateInspectedJob(nextJobs, job.id);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -188,73 +194,128 @@ export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onActio
     </p>
   );
 
+  const automationKey = loading && jobs.length === 0
+    ? "loading"
+    : loadFailed && jobs.length === 0
+      ? "error"
+      : jobs.length
+        ? "list"
+        : "empty";
+  const automationBody = (
+    <BlurMorph contentKey={automationKey} variant="block">
+      {automationContent}
+    </BlurMorph>
+  );
+
+  const countDisplay = loading && jobs.length === 0 ? (
+    "-"
+  ) : (
+    <RollingNumber value={t("thread.sessionInfo.count", { count: jobs.length })} numericValue={jobs.length} />
+  );
+  const footerLink = (
+    <div className={floatingPanelFooterClassName}>
+      {calendarHref ? (
+        <a
+          href={calendarHref}
+          onClick={onOpenCalendar}
+          className={cn(floatingPanelRowClassName, "group justify-between")}
+        >
+          <span>{t("thread.sessionInfo.openCalendar")}</span>
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-150 motion-safe:group-hover:translate-x-0.5" aria-hidden />
+        </a>
+      ) : (
+        <button
+          type="button"
+          onClick={onOpenCalendar}
+          className={cn(floatingPanelRowClassName, "group justify-between")}
+        >
+          <span>{t("thread.sessionInfo.openCalendar")}</span>
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70 transition-transform duration-150 motion-safe:group-hover:translate-x-0.5" aria-hidden />
+        </button>
+      )}
+    </div>
+  );
+  const triggerButton = (
+    <Button
+      ref={triggerRef}
+      {...(mobile ? {} : escapeFocus.triggerProps)}
+      variant="ghost"
+      size="icon"
+      data-session-info-trigger
+      aria-label={t("thread.header.sessionInfo")}
+      onClick={mobile ? () => setOpen(true) : undefined}
+      className={cn(
+        "host-no-drag h-8 w-8 rounded-control text-muted-foreground/85",
+        "hover:text-foreground",
+      )}
+    >
+      <CalendarClock className="h-4 w-4" />
+    </Button>
+  );
+
   return (
     <>
-      <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
-          <Button
-            ref={triggerRef}
-            {...escapeFocus.triggerProps}
-            variant="ghost"
-            size="icon"
-            aria-label={t("thread.header.sessionInfo")}
+      {mobile ? (
+        <>
+          {triggerButton}
+          <Dialog open={open} onOpenChange={setOpen}>
+            <DialogContent
+              placement="bottom"
+              aria-describedby={undefined}
+              overlayClassName="bg-black/25 backdrop-blur-[8px]"
+              className="gap-2 p-4 pt-5 pb-[max(1rem,env(safe-area-inset-bottom))] outline-none"
+              onCloseAutoFocus={(event) => {
+                if (detailOpen) event.preventDefault();
+              }}
+            >
+              <DialogHeader className="flex flex-row items-center justify-between space-y-0 px-2 pb-1">
+                <DialogTitle className="text-sm font-medium text-muted-foreground">
+                  {t("thread.sessionInfo.automations")}
+                </DialogTitle>
+                <span className="shrink-0 text-[11.5px] tabular-nums text-muted-foreground/75">
+                  {countDisplay}
+                </span>
+              </DialogHeader>
+              {automationBody}
+              {footerLink}
+            </DialogContent>
+          </Dialog>
+        </>
+      ) : (
+        <Popover open={open} onOpenChange={setOpen}>
+          <HoverHint content={t("thread.header.sessionInfo")} side="bottom" enabled={!surfacesOpen}>
+            <PopoverTrigger asChild>{triggerButton}</PopoverTrigger>
+          </HoverHint>
+          <PopoverContent
+            align="end"
+            sideOffset={8}
+            collisionPadding={8}
+            aria-label={t("thread.sessionInfo.automations")}
             className={cn(
-              "host-no-drag h-8 w-8 rounded-control text-muted-foreground/85",
-              "hover:text-foreground",
+              floatingPanelClassName,
+              "max-h-[min(var(--radix-popover-content-available-height),20rem)]",
             )}
+            onEscapeKeyDown={escapeFocus.contentProps.onEscapeKeyDown}
+            onCloseAutoFocus={(event) => {
+              if (detailOpen) event.preventDefault();
+              escapeFocus.contentProps.onCloseAutoFocus(event);
+            }}
           >
-            <CalendarClock className="h-4 w-4" />
-          </Button>
-        </PopoverTrigger>
-        <PopoverContent
-          align="end"
-          sideOffset={8}
-          collisionPadding={8}
-          aria-label={t("thread.sessionInfo.automations")}
-          className={cn(
-            floatingPanelClassName,
-            "max-h-[min(var(--radix-popover-content-available-height),20rem)]",
-          )}
-          onEscapeKeyDown={escapeFocus.contentProps.onEscapeKeyDown}
-          onCloseAutoFocus={(event) => {
-            if (detailOpen) event.preventDefault();
-            escapeFocus.contentProps.onCloseAutoFocus(event);
-          }}
-        >
-          <header className={cn(floatingPanelHeaderClassName, "px-2.5")}>
-            <span className={floatingPanelTitleClassName}>
-              {t("thread.sessionInfo.automations")}
-            </span>
-            <span className="shrink-0 text-[11.5px] tabular-nums text-muted-foreground/75">
-              {loading && jobs.length === 0 ? "—" : t("thread.sessionInfo.count", { count: jobs.length })}
-            </span>
-          </header>
+            <header className={cn(floatingPanelHeaderClassName, "px-2.5")}>
+              <span className={floatingPanelTitleClassName}>
+                {t("thread.sessionInfo.automations")}
+              </span>
+              <span className="shrink-0 text-[11.5px] tabular-nums text-muted-foreground/75">
+                {countDisplay}
+              </span>
+            </header>
 
-          {automationContent}
+            {automationBody}
 
-          <div className={floatingPanelFooterClassName}>
-            {calendarHref ? (
-              <a
-                href={calendarHref}
-                onClick={onOpenCalendar}
-                className={cn(floatingPanelRowClassName, "justify-between")}
-              >
-                <span>{t("thread.sessionInfo.openCalendar")}</span>
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
-              </a>
-            ) : (
-              <button
-                type="button"
-                onClick={onOpenCalendar}
-                className={cn(floatingPanelRowClassName, "justify-between")}
-              >
-                <span>{t("thread.sessionInfo.openCalendar")}</span>
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
-              </button>
-            )}
-          </div>
-        </PopoverContent>
-      </Popover>
+            {footerLink}
+          </PopoverContent>
+        </Popover>
+      )}
 
       {dialogsRequested ? <SurfaceErrorBoundary fallback={detailPlaceholder(true)}>
         <Suspense fallback={detailPlaceholder(false)}>
@@ -267,7 +328,7 @@ export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onActio
             onOpenChange={setDetailOpen}
             onAction={handleAction}
             onRequestEdit={(job) => handOffDetail(() => setPendingEdit(job))}
-            onRequestDelete={(job) => handOffDetail(() => setPendingDelete(job))}
+            onRequestDelete={(job) => handOffDetail(() => deletion.stage(job, () => onAction("delete", job)))}
             onCloseAutoFocus={handleDetailCloseAutoFocus}
           />
           <AutomationEditDialog
@@ -285,18 +346,6 @@ export function SessionInfoPopoverView({ jobs, loading, loadFailed, now, onActio
               setDetailOpen(true);
             }}
             onSave={handleEdit}
-          />
-          <AutomationDeleteDialog
-            job={pendingDelete}
-            deleting={actionKey === `delete:${pendingDelete?.id ?? ""}`}
-            error={pendingDelete ? actionError : null}
-            onOpenChange={(nextOpen) => {
-              if (!nextOpen) {
-                setPendingDelete(null);
-                setActionError(null);
-              }
-            }}
-            onConfirm={(job) => handleAction("delete", job)}
           />
         </Suspense>
       </SurfaceErrorBoundary> : null}

@@ -12,6 +12,17 @@
   max-width: calc(var(--composer-content-width, 49.5rem) - 2 * var(--subagent-handle-inset));
 }
 
+/* Clip at the composer seam without creating a backdrop root between the glass and the thread. */
+.subagent-task-dock-viewport {
+  position: absolute;
+  inset: auto -1px 0;
+  box-sizing: content-box;
+  height: 100%;
+  padding: 100dvh 1px 0;
+  overflow: clip;
+  pointer-events: none;
+}
+
 .thread-composer-stack.is-hero .subagent-task-dock {
   --subagent-handle-inset: var(--radius-prominent);
   width: calc(100% - 2 * var(--subagent-handle-inset));
@@ -21,20 +32,7 @@
   padding-top: 0;
 }
 
-.thread-composer-notice {
-  width: calc(100% - 0.5rem);
-  max-width: var(--composer-content-width, 49.5rem);
-  margin-inline: auto;
-}
-
-.thread-composer-stack.is-hero .thread-composer-notice {
-  width: 100%;
-}
-
 @media (min-width: 640px) {
-  .thread-composer-notice {
-    width: 100%;
-  }
   .subagent-task-dock {
     width: calc(100% - 2 * var(--subagent-handle-inset));
   }
@@ -42,7 +40,7 @@
 
 @layer utilities {
   .thread-composer-dock {
-    background: hsl(var(--background));
+    background: transparent;
   }
 
   @keyframes composer-status-strip-enter {
@@ -168,9 +166,6 @@
 [data-compact-controls] .thread-composer-footer-actions {
   gap: 0.25rem;
 }
-[data-compact-controls] .thread-composer-footer-actions {
-  max-width: 50%;
-}
 [data-compact-controls] .thread-composer-action.touch-target {
   flex: none;
   width: 2.75rem;
@@ -204,11 +199,84 @@
 [data-compact-controls] .composer-model-pill {
   height: 2.25rem;
 }
+[data-mobile-inline-thread="true"] .thread-composer-model-badge {
+  min-height: 1.75rem;
+}
+[data-mobile-inline-thread="true"] .composer-model-pill {
+  height: 1.75rem;
+}
+
+/* WeChat-style single-row mobile thread bar: keep input and controls on one row
+ * when short, while growing upward cleanly for multi-line drafts. Keep padding on
+ * the textarea and its reference overlay instead of this wrapper so `inset-0`
+ * overlays share identical scroll geometry. */
+.thread-composer-form[data-mobile-inline-thread="true"] {
+  --composer-action-margin: 0px;
+  --composer-footer-inset: 0.25rem;
+}
+[data-mobile-inline-thread="true"] .thread-composer-input {
+  margin-block: 0.25rem;
+}
+[data-mobile-inline-thread="true"] .thread-composer-input[data-recording="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
+[data-mobile-inline-thread="true"] .thread-composer-input:is([data-overflowing], [data-expanded]) {
+  margin-block: 0.25rem;
+}
+[data-mobile-inline-thread="true"] .thread-composer-footer {
+  position: relative;
+  z-index: 20;
+  align-items: flex-end;
+  min-height: 2.75rem;
+  margin-top: -2.75rem;
+  padding: 0.25rem;
+  pointer-events: none;
+}
+[data-mobile-inline-thread="true"] .thread-composer-footer-primary > *,
+[data-mobile-inline-thread="true"] .thread-composer-footer-actions {
+  pointer-events: auto;
+}
+[data-mobile-inline-thread="true"] .thread-composer-footer-actions {
+  max-width: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.25rem;
+}
+
+/* Keep the normal controls in layout so selecting text never moves the input. */
+.thread-composer-meta:has(> [data-selection-follow-up]) {
+  position: relative;
+}
+.thread-composer-meta:has(> [data-selection-follow-up]) > :not([data-selection-follow-up]) {
+  visibility: hidden;
+  pointer-events: none;
+  opacity: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-mobile-inline-thread] .thread-composer-meta > :not([data-selection-follow-up]) {
+    transition: opacity 90ms ease-out, visibility 90ms;
+  }
+  .thread-composer-meta > [data-selection-follow-up] {
+    animation: composer-quote-in 150ms ease-out 90ms backwards;
+  }
+}
+@keyframes composer-quote-in {
+  from { opacity: 0; transform: translateY(3px); }
+}
 
 @media (pointer: coarse) {
   .thread-composer-meta .touch-target {
-    min-height: 2.75rem;
-    min-width: 2.75rem;
+    position: relative;
+    min-height: 1.75rem;
+    min-width: 1.75rem;
+    height: 1.75rem;
+  }
+  .thread-composer-meta .touch-target::before {
+    content: "";
+    position: absolute;
+    inset: -0.75rem -0.25rem -0.25rem;
+    border-radius: inherit;
   }
 }
 
@@ -226,15 +294,40 @@
   .thread-composer-input:is([data-overflowing], [data-expanded]) {
     margin-block: 0.375rem;
   }
+  .thread-composer-input > [data-scrollbar] {
+    z-index: 11;
+  }
   .thread-composer-input > textarea {
+    field-sizing: content;
     max-height: var(--composer-input-limit, 260px);
     overflow-y: auto;
+  }
+  .composer-inline-overlay {
+    scrollbar-color: transparent transparent;
+  }
+  .composer-inline-overlay::-webkit-scrollbar-thumb,
+  .composer-inline-overlay::-webkit-scrollbar-track,
+  .composer-inline-overlay::-webkit-scrollbar-corner {
+    background: transparent;
+    background-color: transparent;
+  }
+  @media (forced-colors: none) {
+    .thread-composer-input:has(> textarea[data-scroll-y]) > .composer-inline-overlay {
+      scrollbar-width: none;
+      scrollbar-gutter: auto;
+    }
+    .thread-composer-input:has(> textarea[data-scroll-y]) > .composer-inline-overlay::-webkit-scrollbar {
+      display: none;
+    }
   }
   /* A wrapped placeholder must not resize the empty composer. */
   .thread-composer-input textarea:placeholder-shown {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+  .thread-composer-input textarea:placeholder-shown::selection {
+    background-color: transparent;
   }
   .thread-composer-collapsible[data-compact] .thread-composer-input > :is(textarea, [aria-hidden]) {
     display: block;
@@ -279,17 +372,6 @@
       max-inline-size: none;
       margin-inline-start: 0;
       pointer-events: auto;
-    }
-    @media (prefers-reduced-motion: no-preference) {
-      .thread-composer-collapsible .thread-composer-input {
-        transition: inline-size 220ms ease-out;
-      }
-      .thread-composer-collapsible .thread-composer-footer {
-        transition: margin-block-start 220ms ease-out;
-      }
-      .thread-composer-collapsible .thread-composer-footer-primary {
-        transition: flex-grow 220ms ease-out;
-      }
     }
   }
 }

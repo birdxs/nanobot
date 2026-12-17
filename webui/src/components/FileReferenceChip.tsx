@@ -98,15 +98,15 @@ export function FileReferenceChip({
               onClick={interactive ? openPreview : undefined}
               onKeyDown={interactive ? onKeyDown : undefined}
               className={cn(
-                "inline-flex max-w-full items-baseline gap-[0.28em] font-medium leading-[inherit]",
+                "inline-flex max-w-full items-baseline gap-[0.28em] font-medium leading-[inherit] transition-colors duration-150",
                 truncateFromStart && "min-w-0",
                 inlineCode && "inline",
                 interactive
-                  ? "text-content-link transition-colors hover:text-content-link-hover"
+                  ? "text-content-link hover:text-content-link-hover"
                   : "text-muted-foreground",
                 interactive && [
                   "cursor-pointer rounded-compact",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/45",
+                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--content-link)]",
                 ],
               )}
             >
@@ -114,7 +114,7 @@ export function FileReferenceChip({
               <Text
                 data-sheen-text={active ? displayText : undefined}
                 className={cn(
-                  "min-w-0 max-w-full",
+                  "min-w-0 max-w-full select-text",
                   !inlineCode && !truncateFromStart && "[overflow-wrap:anywhere] sm:truncate",
                   inlineCode && "markdown-inline-code whitespace-break-spaces font-mono text-inherit [overflow-wrap:anywhere]",
                   active && !truncateFromStart && "streaming-text-sheen file-reference-sheen",
@@ -190,7 +190,9 @@ function FileImageQuickLook({ path }: { path: string }) {
   const { t } = useTranslation();
   const load = useFilePreviewLoader();
   const [result, setResult] = useState<{ load: typeof load; source: string | null }>();
+  const [loadedSource, setLoadedSource] = useState<string | null>(null);
   const source = result?.load === load ? result?.source : undefined;
+  const loaded = Boolean(source && loadedSource === source);
   useEffect(() => {
     let cancelled = false;
     void load?.(path).then((payload) => {
@@ -203,7 +205,11 @@ function FileImageQuickLook({ path }: { path: string }) {
   </span>;
   return <span data-testid="file-image-quick-look" className="block w-max max-w-full overflow-hidden rounded-mark" aria-hidden>
     {source ? <img src={source} alt="" decoding="async" draggable={false}
-      className="block h-auto max-h-36 w-auto max-w-[min(14rem,calc(100vw-3rem))] rounded-mark object-contain" onError={() => setResult({ load, source: null })} />
+      onLoad={() => setLoadedSource(source)}
+      className={cn(
+        "block h-auto max-h-36 w-auto max-w-[min(14rem,calc(100vw-3rem))] rounded-mark object-contain transition-opacity duration-200",
+        loaded ? "opacity-100" : "opacity-0",
+      )} onError={() => setResult({ load, source: null })} />
       : <span className="block h-36 w-56 max-w-[calc(100vw-3rem)] animate-pulse bg-muted/40 motion-reduce:animate-none" />}
   </span>;
 }

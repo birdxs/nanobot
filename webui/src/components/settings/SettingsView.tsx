@@ -29,7 +29,7 @@ interface SettingsViewProps {
     modelPreset?: string | null,
   ) => boolean | void | Promise<boolean | void>;
   titleOverrides?: Record<string, string>;
-  sessions?: ChatSummary[];
+  sessions?: readonly ChatSummary[];
   onSectionChange?: (section: SettingsSectionKey) => void;
   onLogout?: () => void;
   onRestart?: () => void;
@@ -71,6 +71,7 @@ export function SettingsView({
     initialSection,
     initialSettings,
     onModelNameChange,
+    onBackToChat,
     onSettingsChange,
     onSectionChange,
     onRestart,

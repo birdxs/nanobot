@@ -1,6 +1,7 @@
-import { type KeyboardEvent, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Search, X } from "@/icons";
+import { type KeyboardEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { DialogSearchRow, SearchMark, SearchSummary, useSettledSearch } from "@/components/ui/search";
 import { useTranslation } from "react-i18next";
+import { channelPlatformLabel } from "@/channel-plugins/registry";
 
 import {
   AutomationProtectedBadge,
@@ -14,66 +15,107 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { deriveTitle, visibleSessionPreview } from "@/lib/format";
-import { findLoadedMessagePreview } from "@/lib/loaded-message-search";
+import { findLoadedMessage } from "@/lib/loaded-message-search";
+import { HISTORY_SEARCH_LIMIT, type SearchMessageTarget } from "@/lib/api";
+import { useHistorySearch } from "@/hooks/useHistorySearch";
+import { PersistentToast, ToastViewport } from "@/components/ui/toast";
 import {
   formatCompactRelativeTime,
   resolveProjectIdentity,
   type SessionAttentionState,
 } from "@/lib/session-intelligence";
 import type { ThreadMessageCache } from "@/lib/thread-message-cache";
+import { Scrollbar } from "@/components/ui/scrollbar";
 import { cn } from "@/lib/utils";
 import type { ChatSummary } from "@/lib/types";
 
 interface ParsedSearchQuery {
   status: "all" | "live" | "running" | "active" | "archived";
+  explicitStatus: boolean;
   projects: string[];
   terms: string[];
   textQuery: string;
 }
 
+const ARCHIVED_STATUS_ALIASES = new Set([
+  "archived", "done", "已归档", "归档", "已封存", "封存",
+  "archivado", "archivé", "archive", "ארכיון", "arsip",
+  "アーカイブ", "보관됨", "arquivado", "архив", "lưu-trữ",
+]);
+
+const ACTIVE_STATUS_ALIASES = new Set([
+  "active", "open", "当前", "當前",
+]);
+
+const RUNNING_STATUS_ALIASES = new Set([
+  "running", "运行中", "執行中", "実行中", "실행중",
+]);
+
+const LIVE_STATUS_ALIASES = new Set([
+  "live", "活跃", "活躍", "实时", "即時", "进行中", "進行中",
+  "activo", "actif", "פעיל", "aktif", "진행중", "активный", "đang-mở",
+]);
+
+const ALL_STATUS_ALIASES = new Set([
+  "all", "全部", "todos", "tous", "הכל", "semua", "すべて", "전체", "все", "tất-cả",
+]);
+
+const PROJECT_PREFIXES = [
+  "in:", "project:", "项目:", "專案:", "proyecto:", "projet:",
+  "פרויקט:", "proyek:", "プロジェクト:", "프로젝트:", "projeto:", "проект:", "dự-án:",
+];
+
 function parseSessionSearchQuery(raw: string): ParsedSearchQuery {
   let status: ParsedSearchQuery["status"] = "active";
+  let explicitStatus = false;
   const projects: string[] = [];
   const terms: string[] = [];
-  for (const token of raw.split(/\s+/).filter(Boolean)) {
+  for (const rawToken of raw.split(/\s+/).filter(Boolean)) {
+    const token = rawToken.replace("：", ":");
     if (token.startsWith("is:")) {
       const value = token.slice(3);
-      if (value === "archived" || value === "done" || value === "已归档") {
+      if (ARCHIVED_STATUS_ALIASES.has(value)) {
         status = "archived";
+        explicitStatus = true;
         continue;
       }
-      if (value === "active" || value === "open" || value === "当前") {
+      if (ACTIVE_STATUS_ALIASES.has(value)) {
         status = "active";
+        explicitStatus = true;
         continue;
       }
-      if (value === "running" || value === "运行中") {
+      if (RUNNING_STATUS_ALIASES.has(value)) {
         status = "running";
+        explicitStatus = true;
         continue;
       }
-      if (value === "live") {
+      if (LIVE_STATUS_ALIASES.has(value)) {
         status = "live";
+        explicitStatus = true;
         continue;
       }
-      if (value === "all" || value === "全部") {
+      if (ALL_STATUS_ALIASES.has(value)) {
         status = "all";
+        explicitStatus = true;
         continue;
       }
     }
-    if (token.startsWith("in:") || token.startsWith("project:")) {
-      const value = token.slice(token.indexOf(":") + 1);
+    const projectPrefix = PROJECT_PREFIXES.find((prefix) => token.startsWith(prefix));
+    if (projectPrefix) {
+      const value = token.slice(projectPrefix.length);
       if (value) {
         projects.push(value);
         continue;
       }
     }
-    terms.push(token);
+    terms.push(rawToken);
   }
-  return { status, projects, terms, textQuery: terms.join(" ") };
+  return { status, explicitStatus, projects, terms, textQuery: terms.join(" ") };
 }
 
 interface SessionSearchDialogProps {
   open: boolean;
-  sessions: ChatSummary[];
+  sessions: readonly ChatSummary[];
   activeKey: string | null;
   loading: boolean;
   titleOverrides?: Record<string, string>;
@@ -86,13 +128,16 @@ interface SessionSearchDialogProps {
   defaultWorkspacePath?: string | null;
   messageCache?: ThreadMessageCache;
   onOpenChange: (open: boolean) => void;
-  onSelect: (key: string) => void;
+  onPresenceChange?: (present: boolean) => void;
+  getToken?: () => string;
+  onSelect: (key: string, target?: SearchMessageTarget) => void;
 }
 
 interface SessionSearchResult {
   session: ChatSummary;
   title: string;
   preview?: string;
+  target?: SearchMessageTarget;
   attention: SessionAttentionState;
   archived: boolean;
   projectName: string;
@@ -125,26 +170,34 @@ export function SessionSearchDialog({
   automationCountsByKey,
   defaultWorkspacePath = null,
   messageCache,
+  getToken,
   onOpenChange,
+  onPresenceChange,
   onSelect,
 }: SessionSearchDialogProps) {
   const { t, i18n } = useTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const contentRef = useCallback((node: HTMLDivElement | null) => onPresenceChange?.(!!node), [onPresenceChange]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [query, setQuery] = useState("");
-  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
 
   const messageRevision = useSyncExternalStore(
     open && messageCache ? messageCache.subscribe : noSubscription,
     messageCache?.getRevision ?? noRevision,
   );
   const normalizedQuery = query.trim().toLowerCase();
-  const searchQuery = useDeferredValue(normalizedQuery);
+  const search = useSettledSearch(normalizedQuery, 120);
+  const searchQuery = search.query;
+  const parsed = useMemo(() => parseSessionSearchQuery(searchQuery), [searchQuery]);
+  const effectiveStatus = !parsed.explicitStatus && includeArchived ? "all" : parsed.status;
+  const highlightTerms = parsed.terms;
   const searchRevision = useDeferredValue(messageRevision);
-  const searchPending = searchQuery !== normalizedQuery || searchRevision !== messageRevision;
+  const searchPending = search.pending || searchQuery !== normalizedQuery || searchRevision !== messageRevision;
 
   const archivedSet = useMemo(() => new Set(archivedKeys), [archivedKeys]);
   const runningSet = useMemo(() => new Set(runningChatIds), [runningChatIds]);
@@ -162,6 +215,7 @@ export function SessionSearchDialog({
         projectNameOverrides,
         defaultWorkspacePath,
         generalLabel,
+        platform => channelPlatformLabel(t, platform),
       );
       const attention: SessionAttentionState = recoverySet.has(session.chatId)
         ? "recovery"
@@ -173,7 +227,6 @@ export function SessionSearchDialog({
       const updatedMs = Date.parse(session.updatedAt ?? session.createdAt ?? "") || 0;
       const text = [
         title,
-        visibleSessionPreview(session.preview),
         project.name,
         project.path ?? undefined,
         session.handle ? `@${session.handle.name}` : undefined,
@@ -190,6 +243,7 @@ export function SessionSearchDialog({
         automationCount: automationCountsByKey?.get(session.key) ?? 0,
         updatedMs,
         text,
+        summaryText: `${text} ${visibleSessionPreview(session.preview).toLowerCase()}`,
       };
     });
   }, [
@@ -206,38 +260,43 @@ export function SessionSearchDialog({
     updatedSet,
   ]);
 
-  const sessionResults = useMemo<SessionSearchResult[]>(() => {
-    if (!open) return [];
-    const parsed = parseSessionSearchQuery(searchQuery);
-    const results: SessionSearchResult[] = [];
+  const candidates = useMemo(() => {
+    const candidates = [];
     for (const entry of enrichedSessions) {
-      if (parsed.status === "live" && entry.attention === "idle") continue;
-      if (parsed.status === "running" && entry.attention !== "running") continue;
-      if (parsed.status === "active" && entry.archived) continue;
-      if (parsed.status === "archived" && !entry.archived) continue;
+      if (effectiveStatus === "live" && entry.attention === "idle") continue;
+      if (effectiveStatus === "running" && entry.attention !== "running") continue;
+      if (effectiveStatus === "active" && entry.archived) continue;
+      if (effectiveStatus === "archived" && !entry.archived) continue;
       if (parsed.projects.length > 0) {
         const projectHaystack = `${entry.project.name} ${entry.project.path ?? ""}`.toLowerCase();
         if (!parsed.projects.every((needle) => projectHaystack.includes(needle))) continue;
       }
 
-      let matchPreview: string | undefined;
-      if (parsed.terms.length > 0) {
-        const directMatch = parsed.terms.every((term) => entry.text.includes(term));
-        if (!directMatch) {
-          matchPreview = messageCache
-            ? findLoadedMessagePreview(
-                messageCache.readLoadedMessages(entry.session.chatId),
-                parsed.textQuery,
-              )
-            : undefined;
-          if (matchPreview === undefined) continue;
-        }
-      }
+      const title = entry.title.toLowerCase();
+      const rank = !parsed.textQuery || title === parsed.textQuery ? 0
+        : parsed.terms.every(term => title.includes(term)) ? 1
+        : parsed.terms.every(term => entry.text.includes(term)) ? 2 : 3;
+      candidates.push({ entry, rank });
+    }
+    return candidates.sort((a, b) => a.rank - b.rank || b.entry.updatedMs - a.entry.updatedMs);
+  }, [effectiveStatus, enrichedSessions, parsed]);
 
+  const chatIds = useMemo(() => candidates.filter(c => c.rank === 3)
+    .map(c => c.entry.session.chatId), [candidates]);
+  const history = useHistorySearch(open && !search.pending ? getToken : undefined, parsed.textQuery, chatIds);
+
+  const sessionResults = useMemo<SessionSearchResult[]>(() => {
+    const results: SessionSearchResult[] = [];
+    for (const { entry, rank } of candidates) {
+      const hit: ({ preview: string } & SearchMessageTarget) | undefined = rank === 3 ? history.matches?.get(entry.session.chatId) ?? (
+        entry.session.kind !== "channel" && messageCache
+          ? findLoadedMessage(messageCache.readLoadedMessages(entry.session.key), parsed.textQuery) : undefined) : undefined;
+      if (rank === 3 && !hit && (history.pending || !parsed.terms.every(term => entry.summaryText.includes(term)))) continue;
       results.push({
         session: entry.session,
         title: entry.title,
-        preview: matchPreview,
+        preview: hit?.preview,
+        target: hit && { messageId: hit.messageId, cursor: hit.cursor, generation: hit.generation },
         attention: entry.attention,
         archived: entry.archived,
         projectName: entry.project.name,
@@ -247,13 +306,16 @@ export function SessionSearchDialog({
     }
     return results;
   }, [
-    enrichedSessions,
+    candidates,
+    history.pending,
+    history.matches,
     messageCache,
-    open,
-    searchQuery,
+    parsed,
     searchRevision,
   ]);
 
+  // Cold matches may be inserted ahead of the row the user already chose.
+  const highlightedIndex = highlightedKey === null ? 0 : sessionResults.findIndex(row => row.session.key === highlightedKey);
   const itemCount = sessionResults.length;
   const rowHeight = 62;
   const windowStart = Math.max(0, Math.min(itemCount - 1, Math.floor(scrollTop / rowHeight) - 4));
@@ -262,27 +324,22 @@ export function SessionSearchDialog({
   useEffect(() => {
     if (!open) return;
     setQuery("");
-    setHighlightedIndex(0);
+    setIncludeArchived(false);
+    setHighlightedKey(null);
   }, [open]);
 
   useEffect(() => {
-    setHighlightedIndex(0);
+    setHighlightedKey(null);
     setScrollTop(0);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [normalizedQuery]);
-
-  useEffect(() => {
-    setHighlightedIndex((index) =>
-      itemCount === 0 ? 0 : Math.min(index, itemCount - 1),
-    );
-  }, [itemCount]);
 
   useEffect(() => {
     itemRefs.current = itemRefs.current.slice(0, itemCount);
   }, [itemCount]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || highlightedIndex < 0) return;
     const scroller = scrollRef.current;
     if (scroller) {
       const top = highlightedIndex * rowHeight;
@@ -297,15 +354,18 @@ export function SessionSearchDialog({
     });
   }, [highlightedIndex, open]);
 
-  const handleSelect = (key: string) => {
+  const handleSelect = ({ session, target }: SessionSearchResult) => {
     if (searchPending) return;
     returnFocus.current = null; // Navigation owns focus after a selection.
     onOpenChange(false);
-    onSelect(key);
+    if (target) onSelect(session.key, target);
+    else onSelect(session.key);
   };
 
-  const restoreInputFocus = () => {
-    if (!isCoarsePointer()) inputRef.current?.focus({ preventScroll: true });
+  const clearSearch = (focusInput: boolean) => {
+    setQuery("");
+    setIncludeArchived(false);
+    if (focusInput) inputRef.current?.focus({ preventScroll: true });
   };
 
   const handleDialogKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -317,7 +377,10 @@ export function SessionSearchDialog({
       const step = event.key === "ArrowDown" ? 1 : -1;
       // Once navigating by arrow, keep Enter and typing with the search field.
       inputRef.current?.focus({ preventScroll: true });
-      setHighlightedIndex(itemCount === 0 ? 0 : (index + step + itemCount) % itemCount);
+      if (itemCount) {
+        const next = index < 0 ? (step > 0 ? 0 : itemCount - 1) : (index + step + itemCount) % itemCount;
+        setHighlightedKey(sessionResults[next].session.key);
+      }
       return;
     }
     if (event.key === "Enter" && event.target === inputRef.current) {
@@ -325,23 +388,31 @@ export function SessionSearchDialog({
       if (searchPending) return;
       const highlighted = sessionResults[highlightedIndex];
       if (!highlighted) return;
-      handleSelect(highlighted.session.key);
+      handleSelect(highlighted);
     }
   };
 
-  const emptyLabel = normalizedQuery
+  const emptyLabel = history.pending ? t("message.agentActivity.searchingPlain") : searchQuery
     ? t("sidebar.noSearchResults")
     : t("chat.noSessions");
 
-  const placeholderText = "in:project is:archived is:live @handle";
-
-  if (!open) return null;
+  const placeholderText = t("sidebar.searchFilterPlaceholder", {
+    defaultValue: "in:project is:archived is:live @handle",
+  });
+  const canOfferArchivedToggle = !history.pending
+    && history.error === undefined
+    && effectiveStatus === "active"
+    && archivedSet.size > 0
+    && sessions.some((session) => archivedSet.has(session.key));
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        ref={contentRef}
         placement="top"
         showCloseButton={false}
+        {...(!open ? { inert: "" } : {})}
+        onEscapeKeyDown={event => { if (event.isComposing) event.preventDefault(); }}
         overlayClassName="bg-black/20 backdrop-blur-[2px] dark:bg-black/45"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -363,55 +434,57 @@ export function SessionSearchDialog({
         </DialogDescription>
 
         {/* Search Input */}
-        <div className="session-search-input flex h-[52px] shrink-0 items-center gap-3 border-b border-border/45 px-4 dark:border-white/[0.07]">
-          <Search
-            className="h-4 w-4 shrink-0 text-muted-foreground/70"
-            aria-hidden
-          />
-          <input
-            ref={inputRef}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={placeholderText}
-            aria-label={t("sidebar.searchAria")}
-            className="h-full min-w-0 flex-1 bg-transparent text-reading text-foreground outline-none placeholder:text-muted-foreground/65"
-          />
-          {query ? (
-            <button
-              type="button"
-              tabIndex={-1}
-              aria-label={t("common.clearSearch")}
-              onClick={() => {
-                setQuery("");
-                restoreInputFocus();
-              }}
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/65 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden />
-            </button>
-          ) : null}
-        </div>
+        <DialogSearchRow label={t("sidebar.searchAria")} inputRef={inputRef} placeholder={placeholderText} maxLength={256}
+          value={query} onChange={event => setQuery(event.target.value)} {...search.inputProps}
+          hasResults={itemCount > 0} onClear={event => clearSearch(event.detail === 0 || !isCoarsePointer())} />
+        <SearchSummary query={searchQuery} pending={searchPending || history.pending || history.error !== undefined || loading} count={itemCount} />
+
+        <ToastViewport surface="catalog">
+          {history.error !== undefined && (
+            <PersistentToast
+              tone="error"
+              message={t("message.agentActivity.searchFailedPlain")}
+              detail={history.error}
+              action={{ label: t("common.retry"), run: () => { inputRef.current?.focus(); history.retry(); } }}
+            />
+          )}
+        </ToastViewport>
 
         {/* Virtualized Results */}
         <div
           ref={scrollRef}
           onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
           data-testid="session-search-scroll"
-          aria-busy={searchPending}
+          aria-busy={searchPending || history.pending}
           className={cn(
-            "zen-no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2.5 pt-2",
+            "min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2.5 pt-2",
             itemCount > 6 && "[mask-image:linear-gradient(to_bottom,black_calc(100%-16px),transparent)]",
           )}
         >
+          <Scrollbar compact />
           <section>
             {loading && sessions.length === 0 ? (
-              <div className="px-2 py-7 text-ui text-muted-foreground">
+              <div className="px-2 py-7 text-center text-ui text-muted-foreground">
                 {t("chat.loading")}
               </div>
             ) : sessionResults.length === 0 ? (
-              <div className="px-2 py-7 text-ui text-muted-foreground">
-                {emptyLabel}
-              </div>
+              history.error === undefined && (
+                <div className="flex flex-col items-center gap-2.5 px-2 py-7 text-center">
+                  <p className="text-ui text-muted-foreground">{emptyLabel}</p>
+                  {canOfferArchivedToggle ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncludeArchived(true);
+                        inputRef.current?.focus({ preventScroll: true });
+                      }}
+                      className="inline-flex h-8 items-center rounded-full border border-border/60 bg-foreground/[0.03] px-3.5 text-caption font-medium text-foreground/85 transition-colors hover:bg-foreground/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-white/[0.1] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+                    >
+                      {t("sidebar.includeArchived")}
+                    </button>
+                  ) : null}
+                </div>
+              )
             ) : (
               <ul className={cn(itemCount > 6 && "pb-3")}>
                 <li aria-hidden style={{ height: windowStart * rowHeight }} />
@@ -433,9 +506,9 @@ export function SessionSearchDialog({
                         }}
                         type="button"
                         disabled={searchPending}
-                        onFocus={() => setHighlightedIndex(index)}
-                        onMouseEnter={() => setHighlightedIndex(index)}
-                        onClick={() => handleSelect(session.key)}
+                        onFocus={() => setHighlightedKey(session.key)}
+                        onMouseEnter={() => setHighlightedKey(session.key)}
+                        onClick={() => handleSelect(result)}
                         aria-current={active ? "page" : undefined}
                         className={cn(
                           "group flex h-full w-full min-w-0 flex-col justify-center rounded-xl px-2 text-left transition-colors focus-visible:outline-none",
@@ -450,10 +523,10 @@ export function SessionSearchDialog({
                               <SessionStatusDot state={result.attention} className="self-center" />
                             ) : null}
                             <span className={cn("min-w-0 truncate text-control-label", result.archived && "text-muted-foreground/75")}>
-                              {title}
+                              <SearchMark text={title} query={highlightTerms} />
                             </span>
                             <span className="max-w-[7rem] shrink-0 truncate text-caption text-muted-foreground/60">
-                              {result.projectName}
+                              <SearchMark text={result.projectName} query={highlightTerms} />
                             </span>
                             <MutedHandleBadge handle={session.handle} className="hidden sm:inline" />
                             {result.automationCount > 0 ? (
@@ -470,7 +543,7 @@ export function SessionSearchDialog({
 
                           <div className="shrink-0">
                             {active ? (
-                              <span className="rounded-full bg-foreground/[0.07] px-2 py-0.5 text-ui-label text-muted-foreground dark:bg-white/[0.10]">
+                              <span className="rounded-full bg-foreground/[0.07] px-2.5 py-0.5 text-ui-label text-muted-foreground dark:bg-white/[0.10]">
                                 {t("chat.activity.viewing")}
                               </span>
                             ) : (
@@ -483,7 +556,7 @@ export function SessionSearchDialog({
 
                         {showPreview ? (
                           <span className="mt-0.5 block w-full truncate text-caption text-muted-foreground/75">
-                            {preview}
+                            <SearchMark text={preview} query={highlightTerms} />
                           </span>
                         ) : null}
                       </button>
@@ -495,6 +568,9 @@ export function SessionSearchDialog({
             )}
           </section>
         </div>
+        {history.matches?.size === HISTORY_SEARCH_LIMIT && (
+          <p className="px-4 pb-2 text-caption text-muted-foreground">{t("sidebar.searchLimit", { count: HISTORY_SEARCH_LIMIT })}</p>
+        )}
       </DialogContent>
     </Dialog>
   );

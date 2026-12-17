@@ -20,7 +20,13 @@ from nanobot.providers.base import (
     resolve_stream_idle_timeout_s,
     tool_arguments_object_for_replay,
 )
+from nanobot.providers.claude_models import (
+    ADAPTIVE_ONLY_MIN_VERSIONS,
+    THINKING_DISABLE_MIN_VERSIONS,
+    model_version_at_least,
+)
 from nanobot.providers.images import prepare_message_images
+from nanobot.providers.registry import MINIMAX_EFFORT_MODELS
 
 if TYPE_CHECKING:
     from nanobot.providers.registry import ProviderSpec
@@ -34,22 +40,6 @@ def _gen_tool_id() -> str:
 
 _VALID_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
 
-_CLAUDE_MODEL_VERSION = re.compile(
-    r"claude-(?P<family>[a-z]+)-(?P<major>\d+)"
-    r"(?:-(?P<minor>\d{1,2})(?=-|$))?"
-)
-_ADAPTIVE_ONLY_MIN_VERSIONS = {
-    "haiku": (5, 5),
-    "opus": (4, 7),
-    "sonnet": (5, 0),
-    "fable": (5, 0),
-    "mythos": (5, 0),
-}
-_THINKING_DISABLE_MIN_VERSIONS = {
-    "haiku": (5, 5),
-    "opus": (5, 0),
-    "sonnet": (5, 0),
-}
 _BINDING_BETA = "thinking-binding-controls-2026-08-01"
 # Only models with preserved thinking bind signatures to the request prefix.
 _PREFIX_BOUND_THINKING_MIN_VERSIONS = {
@@ -57,20 +47,6 @@ _PREFIX_BOUND_THINKING_MIN_VERSIONS = {
     "opus": (5, 5), "sonnet": (5, 5), "haiku": (5, 5),
 }
 _SAMPLING_DEPRECATED_MODELS = {"claude-mythos-preview"}
-
-
-def _model_version_at_least(
-    model_name: str,
-    minimum_versions: dict[str, tuple[int, int]],
-) -> bool:
-    match = _CLAUDE_MODEL_VERSION.search(model_name.lower())
-    if match is None:
-        return False
-    minimum = minimum_versions.get(match.group("family"))
-    if minimum is None:
-        return False
-    version = (int(match.group("major")), int(match.group("minor") or 0))
-    return version >= minimum
 
 
 def _sanitize_tool_id(tid: str) -> str:
@@ -141,59 +117,10 @@ class AnthropicProvider(LLMProvider):
 
     @classmethod
     def _handle_error(cls, e: Exception) -> LLMResponse:
-        response = getattr(e, "response", None)
-        headers = getattr(response, "headers", None)
-        payload = (
-            getattr(e, "body", None)
-            or getattr(e, "doc", None)
-            or getattr(response, "text", None)
-        )
-        if payload is None and response is not None:
-            response_json = getattr(response, "json", None)
-            if callable(response_json):
-                try:
-                    payload = response_json()
-                except Exception:
-                    payload = None
+        payload = cls._sdk_error_payload(e)
         payload_text = payload if isinstance(payload, str) else str(payload) if payload is not None else ""
         msg = f"Error: {payload_text.strip()[:500]}" if payload_text.strip() else f"Error calling LLM: {e}"
-        retry_after = cls._extract_retry_after_from_headers(headers)
-        if retry_after is None:
-            retry_after = LLMProvider._extract_retry_after(msg)
-
-        status_code = getattr(e, "status_code", None)
-        if status_code is None and response is not None:
-            status_code = getattr(response, "status_code", None)
-
-        should_retry: bool | None = None
-        if headers is not None:
-            raw = headers.get("x-should-retry")
-            if isinstance(raw, str):
-                lowered = raw.strip().lower()
-                if lowered == "true":
-                    should_retry = True
-                elif lowered == "false":
-                    should_retry = False
-
-        error_kind: str | None = None
-        error_name = e.__class__.__name__.lower()
-        if "timeout" in error_name:
-            error_kind = "timeout"
-        elif "connection" in error_name:
-            error_kind = "connection"
-        error_type, error_code = LLMProvider._extract_error_type_code(payload)
-
-        return LLMResponse(
-            content=msg,
-            finish_reason="error",
-            retry_after=retry_after,
-            error_status_code=int(status_code) if status_code is not None else None,
-            error_kind=error_kind,
-            error_type=error_type,
-            error_code=error_code,
-            error_retry_after_s=retry_after,
-            error_should_retry=should_retry,
-        )
+        return cls._sdk_error_response(e, msg, payload)
 
     @staticmethod
     def _strip_prefix(model: str) -> str:
@@ -596,10 +523,10 @@ class AnthropicProvider(LLMProvider):
             if self._spec is not None else self._strip_prefix(model or self.default_model)
         )
         reasoning_effort_lower = reasoning_effort.lower() if reasoning_effort else None
-        disable_thinking = reasoning_effort_lower == "none" and _model_version_at_least(
-            model_name, _THINKING_DISABLE_MIN_VERSIONS,
+        disable_thinking = reasoning_effort_lower == "none" and model_version_at_least(
+            model_name, THINKING_DISABLE_MIN_VERSIONS,
         )
-        check_binding = _model_version_at_least(model_name, _PREFIX_BOUND_THINKING_MIN_VERSIONS) and any(
+        check_binding = model_version_at_least(model_name, _PREFIX_BOUND_THINKING_MIN_VERSIONS) and any(
             msg.get("thinking_blocks") for msg in messages if msg.get("role") == "assistant"
         )
         if check_binding and disable_thinking:
@@ -618,7 +545,7 @@ class AnthropicProvider(LLMProvider):
 
         max_tokens = max(1, max_tokens)
         thinking_enabled = reasoning_effort_lower not in (None, "", "none")
-        adaptive_only = _model_version_at_least(model_name, _ADAPTIVE_ONLY_MIN_VERSIONS)
+        adaptive_only = model_version_at_least(model_name, ADAPTIVE_ONLY_MIN_VERSIONS)
         # Mythos Preview rejects sampling parameters but still accepts manual
         # thinking budgets, so it is not part of the adaptive-only capability.
         omit_temperature = (
@@ -634,7 +561,14 @@ class AnthropicProvider(LLMProvider):
         if system:
             kwargs["system"] = system
 
-        if disable_thinking:
+        minimax_effort = self.provider_name == "minimax_anthropic" and model_name.lower() in MINIMAX_EFFORT_MODELS
+        if minimax_effort:
+            # Always-on reasoning uses output_config, never a Claude token budget.
+            if reasoning_effort_lower in ("none", "minimal"):
+                kwargs["output_config"] = {"effort": "low"}
+            elif reasoning_effort_lower and reasoning_effort_lower != "adaptive":
+                kwargs["output_config"] = {"effort": reasoning_effort_lower}
+        elif disable_thinking:
             # These models think by default, so omission would not honor an
             # explicit request to disable thinking.
             kwargs["thinking"] = {"type": "disabled"}
@@ -650,8 +584,10 @@ class AnthropicProvider(LLMProvider):
             kwargs["thinking"] = {"type": "adaptive"}
             kwargs["output_config"] = {"effort": reasoning_effort_lower}
         elif thinking_enabled:
-            budget_map = {"low": 1024, "medium": 4096, "high": max(8192, max_tokens)}
-            budget = budget_map.get(reasoning_effort_lower, 4096)
+            if reasoning_effort_lower in {"high", "xhigh", "max"}:
+                budget = max(8192, max_tokens)
+            else:
+                budget = 1024 if reasoning_effort_lower == "low" else 4096
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
             kwargs["max_tokens"] = max(max_tokens, budget + 4096)
             if not omit_temperature:
@@ -661,7 +597,7 @@ class AnthropicProvider(LLMProvider):
 
         if anthropic_tools:
             kwargs["tools"] = anthropic_tools
-            tc = self._convert_tool_choice(tool_choice, thinking_enabled)
+            tc = self._convert_tool_choice(tool_choice, thinking_enabled or minimax_effort)
             if tc:
                 kwargs["tool_choice"] = tc
 

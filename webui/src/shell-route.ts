@@ -159,7 +159,7 @@ export function readShellRoute(): ShellRoute {
   return defaultShellRoute();
 }
 
-export function shellRouteHash(route: ShellRoute): string {
+function shellRouteHash(route: ShellRoute): string {
   if (route.view === "overview") {
     return "#/overview";
   }
@@ -182,6 +182,10 @@ export function shellRouteHash(route: ShellRoute): string {
   }
   const query = params.toString();
   return `#/${route.view}${query ? `?${query}` : ""}`;
+}
+
+export function shellRouteKey(route: ShellRoute): string {
+  return `${shellRouteHash(route)}|${route.landing ? "1" : "0"}|${route.activeKey ?? ""}|${route.temporary ? "1" : "0"}|${route.settingsFocus ?? ""}`;
 }
 
 export function writeShellRoute(route: ShellRoute, replace = false): void {

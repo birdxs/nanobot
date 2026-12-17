@@ -14,12 +14,16 @@ function startupSkeleton(): Plugin {
     name: "nanobot-startup-skeleton",
     transformIndexHtml: {
       order: "post",
-      handler(html) {
+      async handler(html) {
         if (!html.includes("<!--startup-shell-->")) return html;
-        const css = [
+        const rawCss = [
           "content-column.css", "settings/shared/catalog-layout.css", "startup-skeleton.css",
           "conversation-placeholders.css", "startup-conversation.css", "startup-management.css",
         ].map(file => readFileSync(path.resolve(__dirname, "src/components", file), "utf8")).join("\n");
+        const css = (await transformWithEsbuild(rawCss, "startup-skeleton.css", {
+          loader: "css",
+          minify: true,
+        })).code.trim();
         const initialize = `var shell = document.querySelector('.startup-shell'); var layout = (${readStartupLayout.toString()})(${JSON.stringify(SETTINGS_SECTION_KEYS)});
           shell.dataset.startupSurface = layout.surface; shell.dataset.startupSection = layout.section;
           shell.dataset.existingChat = String(layout.existingChat); shell.dataset.calendarWeeks = String(layout.calendarWeeks);`;
@@ -243,8 +247,10 @@ export default defineConfig(({ mode }) => {
       ],
       coverage: {
         provider: "v8",
-        include: ["src/**/*.{ts,tsx}"],
-        exclude: ["src/tests/**", "src/dev/**", "src/**/*.d.ts"],
+        // With external sources, V8 matches absolute paths rather than paths relative to webui.
+        allowExternal: true,
+        include: ["**/webui/src/**/*.{ts,tsx}", "**/packages/client-core/**/*.ts"],
+        exclude: ["**/webui/src/tests/**", "**/webui/src/dev/**", "**/*.d.ts"],
         reporter: ["text", "json-summary"],
         thresholds: {
           statements: 85,

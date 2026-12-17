@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypedDict, Unpack
@@ -13,7 +12,6 @@ from nanobot.agent.hook import AgentHook, AgentTurnHookFactory
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.model_presets import PresetCatalogLoader, PresetSnapshotLoader
 from nanobot.agent.model_runtime import ModelRuntimeResolver
-from nanobot.agent.subagent_status import SubagentStatus
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.turn_delivery import TurnDeliveryFactory
 from nanobot.bus.events import InboundMessage
@@ -31,11 +29,13 @@ from nanobot.runtime_context import (
 )
 from nanobot.session.manager import SessionManager
 from nanobot.session.recovery import RecoveryAdmission
+from nanobot.triggers.local_store import LocalTriggerStore
 
 
 class _LoopServices(TypedDict, total=False):
     builtin_assembly: Callable[[SessionManager, MessageBus, ToolRegistry, CommandRouter], ExecutionPolicy]
     cron_service: CronService
+    local_trigger_store: LocalTriggerStore
     hook_factories: list[AgentTurnHookFactory] | None
     hooks: list[AgentHook] | None
     recovery_admission: RecoveryAdmission | None
@@ -89,17 +89,6 @@ def visible_message(message: dict) -> dict:
     return public_history_message(message)
 
 
-async def save_completed_subagent(loop: AgentLoop, task_id: str, owner: str) -> None:
-    """Persist the child that owns a synthetic completion notification."""
-    assert loop.subagents.sessions is not None
-    now = time.monotonic()
-    await loop.subagents.sessions.create(SubagentStatus(
-        task_id=task_id, label=task_id, task_description="Background work",
-        owner=owner, started_at=now, finished_at=now, completed_at=time.time(),
-        state="done", phase="done",
-    ))
-
-
 async def run_session(loop: AgentLoop, msg: InboundMessage) -> None:
     """Submit input and wait for its session worker to finish."""
     await loop._enqueue_session_message(msg)
@@ -130,7 +119,11 @@ def mock_session_manager(*_args, **_kwargs):
     manager.get_or_create.side_effect = lambda key: Session(key=key)
     manager.state = MagicMock(spec=SessionState)
     manager.state.get = AsyncMock(side_effect=lambda key: manager.get_or_create(key))
+    manager.state.get_replay = AsyncMock(side_effect=lambda key: manager.get_or_create(key))
+    manager.state.get_header = AsyncMock(side_effect=lambda key: manager.get_or_create(key))
     manager.state.read = AsyncMock(return_value=None)
+    manager.state.read_replay = AsyncMock(return_value=None)
+    manager.state.read_header = AsyncMock(return_value=None)
     manager.state.read_metadata = AsyncMock(return_value=None)
     manager.state.list_session_activity = AsyncMock(return_value=[])
     manager.state.peek.return_value = None

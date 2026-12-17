@@ -1,13 +1,14 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type WebSocketRoute } from "@playwright/test";
+import type { ActiveDialogueRow } from "../src/lib/types";
 
-test("reading idle conversations keeps them active in this tab until eight hours after selection", async ({ page }) => {
+test("explicit visits reach open and newly connected tabs in the same order without a refresh renewing them", async ({ page }) => {
   const topics = [
     { id: "release", title: "Release notes", prompt: "What changed in this release?", answer: "The release notes are ready for review." },
     { id: "guide", title: "Onboarding guide", prompt: "Where should new teammates start?", answer: "Start with the onboarding checklist." },
   ];
   const sessions = topics.map(({ id, title, prompt }) => ({ key: `websocket:${id}`, title, preview: prompt,
     created_at: "2025-01-02T10:00:00Z", updated_at: "2025-01-02T10:05:00Z" }));
-  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.setViewportSize({ width: 1440, height: 800 });
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
   const context = page.context();
   await context.addInitScript(() => localStorage.setItem("nanobot.locale", "en"));
@@ -16,7 +17,26 @@ test("reading idle conversations keeps them active in this tab until eight hours
     token: "fixture", api_token: "fixture", ws_path: "/dialogue-events", expires_in: 300,
     terminal: { webui: { capabilities: ["webui.core.v1"] } },
   } }));
-  await context.routeWebSocket("**/dialogue-events*", () => {});
+  const peers = new Set<WebSocketRoute>();
+  const rows = new Map<string, ActiveDialogueRow>();
+  const snapshot = () => JSON.stringify({ event: "active_dialogues", rows: [...rows.values()] });
+  const visits: string[] = [];
+  let now = Date.parse("2025-02-01T08:00:00Z");
+  await context.routeWebSocket("**/dialogue-events*", ws => {
+    peers.add(ws);
+    ws.onClose(() => { peers.delete(ws); });
+    ws.onMessage(raw => {
+      const frame = JSON.parse(String(raw));
+      if (frame.type === "get_active_dialogues") {
+        ws.send(snapshot());
+      } else if (frame.type === "update_active_dialogue" && frame.viewed) {
+        visits.push(frame.key);
+        rows.set(frame.key, { key: frame.key, sequence: rows.get(frame.key)?.sequence ?? rows.size + 1,
+          viewed_until_ms: now + 8 * 3_600_000, active_until_ms: 0, running: false, queued: false, unread: false, recovery: false, pinned: false });
+        for (const peer of peers) peer.send(snapshot());
+      }
+    });
+  });
   await context.route("**/api/**", route => {
     const { pathname, searchParams } = new URL(route.request().url());
     if (pathname === "/api/sessions") return route.fulfill({ json: searchParams.has("view")
@@ -38,19 +58,27 @@ test("reading idle conversations keeps them active in this tab until eight hours
     await expect(page.getByText(topic.answer, { exact: true })).toBeVisible();
   };
   const select = async (topic: typeof release) => {
+    await page.getByRole("button", { name: "Switch project" }).hover();
     await page.getByTestId("topbar-session-switcher").click();
     await page.getByRole("menuitem", { name: new RegExp(topic.title) }).click();
     await read(topic);
   };
-  const panel = page.getByRole("region", { name: "Active conversations" });
-  const viewed = (title: string) => panel.getByRole("button", { name: `${title} Recently viewed` });
+  const panel = page.getByRole("region", { name: "Active topics" });
+  const viewed = (title: string) => panel.getByRole("button", { name: title, exact: true });
   await page.goto("/#/chat/websocket%3Arelease");
   await read(release);
   await expect(panel).toHaveCount(0); // Deep link alone is not a selection.
   await select(guide);
   await expect(viewed(guide.title)).toBeVisible();
+  const freshTab = await context.newPage();
+  await freshTab.setViewportSize({ width: 1440, height: 800 });
+  await freshTab.goto(page.url());
+  const otherRows = freshTab.getByRole("region", { name: "Active topics" }).getByRole("listitem");
+  await expect(otherRows).toHaveText([guide.title]);
+  now += 3_600_000;
   await page.clock.fastForward("01:00:00");
   await select(release);
+  await expect(otherRows).toHaveText([guide.title, release.title]);
   await expect(viewed(guide.title)).toBeVisible();
   await expect(viewed(release.title)).toHaveAttribute("aria-current", "page");
   await page.clock.fastForward("06:59:00");
@@ -58,10 +86,8 @@ test("reading idle conversations keeps them active in this tab until eight hours
   await read(release);
   await expect(viewed(guide.title)).toBeVisible();
   await expect(viewed(release.title)).toBeVisible();
-  const freshTab = await context.newPage();
-  await freshTab.goto(page.url());
-  await expect(freshTab.getByText(release.answer, { exact: true })).toBeVisible();
-  await expect(freshTab.getByRole("region", { name: "Active conversations" })).toHaveCount(0);
+  await expect(panel.getByRole("listitem")).toHaveText([guide.title, release.title]);
+  expect(visits).toEqual([`websocket:${guide.id}`, `websocket:${release.id}`]);
   await freshTab.close();
   await page.clock.fastForward("00:02:00");
   await expect(viewed(guide.title)).toHaveCount(0);
